@@ -15,6 +15,7 @@ import {
 import ConfirmDialog from "./common/ConfirmDialog";
 import UploadModeToggle from "./common/UploadModeToggle";
 import { startBabeldocUpload, openBabeldocDoc } from "../lib/babeldocUpload";
+import { useBabelDocStore } from "../stores/babeldocStore";
 import {
   openFileDialog,
   uploadFile,
@@ -54,6 +55,8 @@ export default function MainPage() {
   const [openingId, setOpeningId] = useState<string | null>(null);
   // 删除文献的二次确认目标（null = 弹窗关闭）
   const [deletingDoc, setDeletingDoc] = useState<DocMeta | null>(null);
+  // 重新翻译确认目标（按当前设置里的模型重跑；模型未变则命中旧译文）
+  const [retranslateDoc, setRetranslateDoc] = useState<DocMeta | null>(null);
   // 扩展：打开文献时发现后端仍在翻译 → 提示接管
   const [attachPrompt, setAttachPrompt] = useState<{
     jobId: string;
@@ -642,8 +645,8 @@ export default function MainPage() {
                   e.stopPropagation();
                   setMenuDoc(menuDoc?.doc_id === d.doc_id ? null : d);
                 }}
-                title="移动到文件夹"
-                aria-label={`移动 ${d.title} 到文件夹`}
+                title="操作"
+                aria-label={`${d.title} 的操作`}
                 className={`absolute right-4 top-4 z-10 rounded-md bg-white/90 p-1 text-slate-500 shadow-sm ring-1 ring-slate-200 transition-opacity duration-150 hover:text-slate-800 dark:bg-slate-900/90 dark:ring-slate-700 dark:hover:text-slate-100 ${
                   menuDoc?.doc_id === d.doc_id
                     ? "opacity-100"
@@ -693,6 +696,35 @@ export default function MainPage() {
                         <path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z" />
                       </svg>
                       重命名
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMenuDoc(null);
+                        if (d.file_exists === false) {
+                          setError("源 PDF 已不在库内，无法重新翻译");
+                          return;
+                        }
+                        setRetranslateDoc(d);
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-slate-700 transition-colors duration-150 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        className="h-3.5 w-3.5 shrink-0"
+                        aria-hidden="true"
+                      >
+                        <path d="M21 12a9 9 0 0 1-15.5 6.2L3 16" />
+                        <path d="M3 21v-5h5" />
+                        <path d="M3 12a9 9 0 0 1 15.5-6.2L21 8" />
+                        <path d="M21 3v5h-5" />
+                      </svg>
+                      重新翻译
                     </button>
                     <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
                     <button
@@ -890,6 +922,59 @@ export default function MainPage() {
           });
         }}
         onCancel={() => setReextract(null)}
+      />
+
+      {/* 重新翻译：按当前设置中的模型重跑。缓存键含模型，
+          换过模型才会真正请求接口；没换则秒开已有译文。 */}
+
+      <ConfirmDialog
+        open={retranslateDoc !== null}
+        title={`重新翻译「${retranslateDoc?.title ?? ""}」`}
+        description="使用设置里当前的翻译模型重新生成译文。模型或目标语言与上次不同时才会重新请求接口；未更换则沿用已有译文，不重复计费。"
+        confirmText="重新翻译"
+        cancelText="取消"
+        onConfirm={() => {
+          const doc = retranslateDoc;
+          setRetranslateDoc(null);
+          if (!doc?.file_path) return;
+          const { configLoaded, isConfigured } = useConfigStore.getState();
+          if (configLoaded && !isConfigured) {
+            setError("请先在设置中配置 API Key，再重新翻译");
+            return;
+          }
+          if (currentTranslationKey()) {
+            setError("已有翻译任务进行中，请等待完成后再重新翻译");
+            return;
+          }
+          if (useBabelDocStore.getState().phase === "running") {
+            setError("已有对照生成任务进行中，请等待完成或取消后再重新翻译");
+            return;
+          }
+          // 丢掉这篇的旧阅读会话，避免页签仍停在换模型前的译文上
+          useSessionsStore.getState().remove(doc.doc_id);
+          if (doc.reader === "babeldoc") {
+            navigatedRef.current = true;
+            void useBabelDocStore
+              .getState()
+              .start(doc.file_path, { force: true })
+              .then(() => {
+                const bdoc = useBabelDocStore.getState();
+                if (bdoc.phase === "error") {
+                  setError(bdoc.error || "重新翻译启动失败");
+                  return;
+                }
+                openBabeldocDoc(doc.file_path, doc.doc_id, doc.title);
+                navigate("/reader/bilingual");
+              });
+            return;
+          }
+          navigatedRef.current = false;
+          pagesWereEmptyRef.current = true;
+          void startTranslation(doc.file_path, `${doc.title}.pdf`).then((r) => {
+            if (!r.ok) setError(r.reason);
+          });
+        }}
+        onCancel={() => setRetranslateDoc(null)}
       />
 
       {/* 删除文献：二次确认（清理索引条目/快照图/库内副本，翻译缓存保留） */}

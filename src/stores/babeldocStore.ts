@@ -29,7 +29,9 @@ interface BabelDocState {
   jobId: string | null;
   /** 当前文件路径（判断点击时是否换了一篇文档） */
   filePath: string | null;
-  start: (filePath: string) => Promise<void>;
+  /** force：跳过「同一文件已完成」短路，供文献卡重新翻译。
+   * 进行中的任务仍拒绝，避免再起一个生成器。 */
+  start: (filePath: string, opts?: { force?: boolean }) => Promise<void>;
   /** 重接管仍在运行的导出任务：不经 POST，
    * 直接恢复 running 态与轮询（App 启动发现 running 列表后调用） */
   reattachRunning: (jobId: string, filePath: string, progress: number) => void;
@@ -87,9 +89,15 @@ export const useBabelDocStore = create<BabelDocState>((set, get) => ({
     return false;
   },
 
-  start: async (filePath: string) => {
-    // 同一篇文档的任务进行中/已完成：不重复发（后端也会幂等，这里直接省请求）
-    if (get().filePath === filePath && (get().phase === "running" || get().phase === "done")) {
+  start: async (filePath: string, opts?: { force?: boolean }) => {
+    // 同一篇文档的任务进行中/已完成：不重复发（后端也会幂等，这里直接省请求）。
+    // force 只跳过「已完成」——重新翻译要按当前模型再问一次后端
+    // （模型变了缓存目录不同，会真正重跑；模型没变后端仍秒回缓存）。
+    // 进行中的任务不在这里改状态，调用方先看 phase === "running"。
+    if (
+      get().filePath === filePath &&
+      (get().phase === "running" || (!opts?.force && get().phase === "done"))
+    ) {
       return;
     }
     stopPolling();
