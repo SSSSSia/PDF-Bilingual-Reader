@@ -269,6 +269,111 @@ export default function DualPdfPage() {
   return <DualPdfViewer dualPath={dualPath} />;
 }
 
+type SelRect = {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+};
+
+/**
+ * 同一栏、同一基线的选区碎片合成一条高亮。
+ * 栏已在调用方按页中线拆开，这里只按垂直中心聚类，行内横向全部并成一条
+ * （词间隙、碎 span 缝都补上）。行距约 1.2 倍字高，中心距阈值 0.55 倍
+ * 不会把相邻两行粘成一块。
+ */
+function mergeLineRects(rects: SelRect[]): SelRect[] {
+  if (!rects.length) return [];
+  const heights = rects.map((r) => r.height).sort((a, b) => a - b);
+  const medH = heights[heights.length >> 1] || 1;
+  const items = rects
+    .filter((r) => r.height <= medH * 2.5 && r.height >= medH * 0.35)
+    .sort((a, b) => a.top - b.top || a.left - b.left);
+  const lines: SelRect[][] = [];
+  for (const r of items) {
+    const cy = (r.top + r.bottom) / 2;
+    let placed = false;
+    for (let i = lines.length - 1; i >= 0 && i >= lines.length - 3; i--) {
+      const line = lines[i];
+      const centers = line.map((x) => (x.top + x.bottom) / 2).sort((a, b) => a - b);
+      const hs = line.map((x) => x.height).sort((a, b) => a - b);
+      const mid = centers[centers.length >> 1];
+      const h = hs[hs.length >> 1] || medH;
+      if (Math.abs(cy - mid) <= h * 0.55) {
+        line.push(r);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) lines.push([r]);
+  }
+  return lines.map((line) => {
+    const hs = line.map((r) => r.height).sort((a, b) => a - b);
+    const med = hs[hs.length >> 1] || medH;
+    const band = line.filter((r) => r.height <= med * 1.8 && r.height >= med * 0.45);
+    const use = band.length ? band : line;
+    const left = Math.min(...line.map((r) => r.left));
+    const right = Math.max(...line.map((r) => r.right));
+    const top = Math.min(...use.map((r) => r.top));
+    const bottom = Math.max(...use.map((r) => r.bottom));
+    return {
+      left,
+      right,
+      top,
+      bottom,
+      width: Math.max(1, right - left),
+      height: Math.max(1, bottom - top),
+    };
+  });
+}
+
+/** 把当前选区画成按行合并的高亮条。条挂在页面缩放层内，坐标除以缩放比
+ *  回到布局空间，手势拉伸时跟文字一起变。复制仍走原生选区。 */
+function paintSelectionBars(root: HTMLElement): void {
+  const layers = root.querySelectorAll<HTMLElement>(".selBars");
+  layers.forEach((el) => el.replaceChildren());
+  const sel = document.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+  const range = sel.getRangeAt(0);
+  const node = range.commonAncestorContainer;
+  const anchor = node.nodeType === 1 ? node : node.parentElement;
+  if (!anchor || !root.contains(anchor)) return;
+  const rects = [...range.getClientRects()].filter(
+    (r) => r.width > 0.4 && r.height > 0.4,
+  );
+  if (!rects.length) return;
+  for (const host of root.querySelectorAll<HTMLElement>("[data-sel-host]")) {
+    const hb = host.getBoundingClientRect();
+    if (hb.width < 2 || hb.height < 2 || host.offsetWidth < 2) continue;
+    const mine = rects.filter((r) => {
+      const cx = (r.left + r.right) / 2;
+      const cy = (r.top + r.bottom) / 2;
+      return cx >= hb.left - 1 && cx <= hb.right + 1 && cy >= hb.top - 1 && cy <= hb.bottom + 1;
+    });
+    if (!mine.length) continue;
+    const mid = hb.left + hb.width / 2;
+    const left = mine.filter((r) => (r.left + r.right) / 2 < mid);
+    const right = mine.filter((r) => (r.left + r.right) / 2 >= mid);
+    const bars = [...mergeLineRects(left), ...mergeLineRects(right)];
+    const layer = host.querySelector(".selBars");
+    if (!layer) continue;
+    const sx = hb.width / host.offsetWidth;
+    const sy = hb.height / host.offsetHeight;
+    if (!(sx > 0.01) || !(sy > 0.01)) continue;
+    for (const b of bars) {
+      const d = document.createElement("div");
+      d.className = "selBar";
+      d.style.left = `${(b.left - hb.left) / sx}px`;
+      d.style.top = `${(b.top - hb.top) / sy}px`;
+      d.style.width = `${b.width / sx}px`;
+      d.style.height = `${b.height / sy}px`;
+      layer.appendChild(d);
+    }
+  }
+}
+
 /** dual PDF 连续渲染：fit-width × zoom，懒渲染（IntersectionObserver 预载 600px）。
  * 缩放两相：liveZoom 驱动页面列宽与位图 transform 拉伸（实时跟手），
  * renderScale（定稿值）驱动 canvas 重栅格——停顿后视口附近页变清晰 */
@@ -308,9 +413,10 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
   // - 选区 = 锚点/终点之间阅读序全含（dual 页文字层 DOM 序即阅读序：每页
   //   左栏原文块在前、右栏译文块在后，实验确认）——刻意拖过中线/跨页 =
   //   「本栏剩余 + 对栏从头到落点」（WPS 语义，用户确认保留）。
-  // 高亮与 Ctrl+C 仍是原生 selection；双击选词（中文整段英文按词）、单击
-  // 收起、Escape 清除。页索引按手势重建（缩放重渲会整页替换 span，连接性
-  // 校验失效即重建）。
+  // 复制仍是原生 selection；可见高亮改由 paintSelectionBars 按行合并
+  // （::selection 透明，避免每个 span 一条碎蓝）。双击选词（中文整段英文
+  // 按词）、单击收起、Escape 清除。页索引按手势重建（缩放重渲会整页替换
+  // span，连接性校验失效即重建）。
   useEffect(() => {
     const root = wrapRef.current;
     if (!root) return;
@@ -547,18 +653,32 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") window.getSelection()?.removeAllRanges();
     };
+    let raf = 0;
+    const schedulePaint = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        paintSelectionBars(root);
+      });
+    };
     root.addEventListener("mousedown", onDown);
     root.addEventListener("dblclick", onDbl);
     document.addEventListener("pointermove", onMove, { passive: true });
     document.addEventListener("mouseup", onUp);
     document.addEventListener("keydown", onKey);
+    document.addEventListener("selectionchange", schedulePaint);
     root.addEventListener("scroll", onScroll, { passive: true });
+    const ro = new ResizeObserver(schedulePaint);
+    ro.observe(root);
     return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
       root.removeEventListener("mousedown", onDown);
       root.removeEventListener("dblclick", onDbl);
       document.removeEventListener("pointermove", onMove);
       document.removeEventListener("mouseup", onUp);
       document.removeEventListener("keydown", onKey);
+      document.removeEventListener("selectionchange", schedulePaint);
       root.removeEventListener("scroll", onScroll);
     };
   }, []);
@@ -830,6 +950,7 @@ function LazyPageCanvas({
           挂在 textLayer 自身会被 render() 抹掉（实测文字层整体塌缩错位、
           有 span 但全部偏出画布，拖选无命中） */}
       <div
+        data-sel-host=""
         className="relative inline-block"
         style={
           {
@@ -846,6 +967,7 @@ function LazyPageCanvas({
           className="bg-white shadow-sm"
           style={{ display: rendered || visible ? undefined : "none" }}
         />
+        <div className="selBars" aria-hidden="true" />
         <div
           ref={textRef}
           className="textLayer absolute inset-0"
