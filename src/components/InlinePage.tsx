@@ -1,4 +1,4 @@
-import { memo, useMemo, type CSSProperties } from "react";
+import { memo, useMemo, useRef, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { usePdfStore } from "../stores/pdfStore";
 import { useUiStore } from "../stores/uiStore";
@@ -15,6 +15,8 @@ import OriginalReader from "./OriginalReader";
 import DualPdfPage from "./DualPdfPage";
 import BabeldocRewriteGate from "./common/BabeldocRewriteGate";
 import { useBabelDocStore } from "../stores/babeldocStore";
+import { useReadingPosition } from "../hooks/useReadingPosition";
+import { readingPosKey } from "../lib/readingPosition";
 
 /** 纯图片块（markdown 图片引用），不与译文配对，整块原样展示 */
 const isPureImage = (t: string) => /^\s*!\[[^\]]*\]\([^)]+\)\s*$/.test(t);
@@ -24,6 +26,7 @@ const isPureImage = (t: string) => /^\s*!\[[^\]]*\]\([^)]+\)\s*$/.test(t);
 const InlineBlock = memo(function InlineBlock({ block }: { block: TextBlock }) {
   return (
     <div
+      data-read-anchor={`${block.page}-${block.block_id}`}
       className="mb-5"
       style={{ contentVisibility: "auto", containIntrinsicSize: "auto 120px" }}
     >
@@ -135,17 +138,7 @@ export default function InlinePage() {
       ) : readerMode === "original_click" ? (
         <OriginalReader />
       ) : (
-      /* 整篇连续文档流：所有页的 block 按文档顺序排布 */
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div
-          className="mx-auto max-w-4xl px-4 md:px-6 pb-16"
-          style={{ "--reader-zoom": zoom } as CSSProperties}
-        >
-          {blocks.map((b) => (
-            <InlineBlock key={`${b.page}-${b.block_id}`} block={b} />
-          ))}
-        </div>
-      </div>
+      <InlineReflow blocks={blocks} zoom={zoom} />
       )}
 
       {/* 翻译进行中：底部状态条 */}
@@ -172,6 +165,35 @@ export default function InlinePage() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/** 重排版紧跟模式的滚动层。单独成组件，是为了只在这条分支挂阅读位置。 */
+function InlineReflow({
+  blocks,
+  zoom,
+}: {
+  blocks: TextBlock[];
+  zoom: number;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const docId = usePdfStore((s) => s.filePath || s.sessionKey);
+  useReadingPosition(
+    ref,
+    docId ? readingPosKey(docId, "parallel-inline") : null,
+    blocks.length > 0,
+  );
+  return (
+    <div ref={ref} className="min-h-0 flex-1 overflow-y-auto">
+      <div
+        className="mx-auto max-w-4xl px-4 pb-16 md:px-6"
+        style={{ "--reader-zoom": zoom } as CSSProperties}
+      >
+        {blocks.map((b) => (
+          <InlineBlock key={`${b.page}-${b.block_id}`} block={b} />
+        ))}
+      </div>
     </div>
   );
 }

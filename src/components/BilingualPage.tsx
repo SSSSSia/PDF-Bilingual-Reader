@@ -1,4 +1,4 @@
-import { memo, useMemo, type CSSProperties } from "react";
+import { memo, useMemo, useRef, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { usePdfStore } from "../stores/pdfStore";
 import { useUiStore } from "../stores/uiStore";
@@ -15,6 +15,8 @@ import OriginalReader from "./OriginalReader";
 import DualPdfPage from "./DualPdfPage";
 import BabeldocRewriteGate from "./common/BabeldocRewriteGate";
 import { useBabelDocStore } from "../stores/babeldocStore";
+import { useReadingPosition } from "../hooks/useReadingPosition";
+import { readingPosKey } from "../lib/readingPosition";
 
 // 纯图片块（图表快照）：后端已令译文=原文，前端整行居中渲染一次
 const isPureImage = (t: string) => /^\s*!\[[^\]]*\]\([^)]+\)\s*$/.test(t);
@@ -27,9 +29,11 @@ const BilingualBlockRow = memo(function BilingualBlockRow({
 }: {
   block: TextBlock;
 }) {
+  const anchor = `${block.page}-${block.block_id}`;
   if (isPureImage(block.original)) {
     return (
       <div
+        data-read-anchor={anchor}
         className="grid grid-cols-1 gap-y-2 border-b border-dashed border-slate-200 dark:border-slate-700 md:grid-cols-2 md:gap-x-8"
         style={{ contentVisibility: "auto", containIntrinsicSize: "auto 260px" }}
       >
@@ -48,6 +52,7 @@ const BilingualBlockRow = memo(function BilingualBlockRow({
   }
   return (
     <div
+      data-read-anchor={anchor}
       className="grid grid-cols-1 border-b border-dashed border-slate-200 dark:border-slate-700 md:grid-cols-2 md:gap-x-8"
       style={{ contentVisibility: "auto", containIntrinsicSize: "auto 160px" }}
     >
@@ -166,30 +171,7 @@ export default function BilingualPage() {
       ) : readerMode === "original_click" ? (
         <OriginalReader />
       ) : (
-      /* 整篇单列滚动：所有页的 block 按文档顺序连续排布 */
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div
-          className="mx-auto max-w-6xl px-4 md:px-6"
-          style={{ "--reader-zoom": zoom } as CSSProperties}
-        >
-          {/* 窄窗口降级为单列：原文在上、译文在下 */}
-
-          <div className="sticky top-0 z-10 hidden grid-cols-2 border-b border-slate-200 bg-slate-50/95 backdrop-blur-sm dark:border-slate-700 dark:bg-slate-900/95 md:grid">
-            <div className="py-2 text-xs font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
-              原文
-            </div>
-            <div className="py-2 text-xs font-semibold uppercase tracking-wide text-blue-500 dark:text-blue-400">
-              译文
-            </div>
-          </div>
-
-          {blocks.map((b) => (
-            <BilingualBlockRow key={`${b.page}-${b.block_id}`} block={b} />
-          ))}
-
-          <div className="h-16" aria-hidden="true" />
-        </div>
-      </div>
+      <BilingualReflow blocks={blocks} zoom={zoom} />
       )}
 
       {/* 翻译进行中：底部状态条（实测反馈：顶部通栏进度条不美观，
@@ -216,6 +198,46 @@ export default function BilingualPage() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/** 重排版左右对照的滚动层。单独成组件，是为了只在这条分支挂阅读位置。 */
+function BilingualReflow({
+  blocks,
+  zoom,
+}: {
+  blocks: TextBlock[];
+  zoom: number;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const docId = usePdfStore((s) => s.filePath || s.sessionKey);
+  useReadingPosition(
+    ref,
+    docId ? readingPosKey(docId, "parallel-bilingual") : null,
+    blocks.length > 0,
+  );
+  return (
+    <div ref={ref} className="min-h-0 flex-1 overflow-y-auto">
+      <div
+        className="mx-auto max-w-6xl px-4 md:px-6"
+        style={{ "--reader-zoom": zoom } as CSSProperties}
+      >
+        <div className="sticky top-0 z-10 hidden grid-cols-2 border-b border-slate-200 bg-slate-50/95 backdrop-blur-sm dark:border-slate-700 dark:bg-slate-900/95 md:grid">
+          <div className="py-2 text-xs font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+            原文
+          </div>
+          <div className="py-2 text-xs font-semibold uppercase tracking-wide text-blue-500 dark:text-blue-400">
+            译文
+          </div>
+        </div>
+
+        {blocks.map((b) => (
+          <BilingualBlockRow key={`${b.page}-${b.block_id}`} block={b} />
+        ))}
+
+        <div className="h-16" aria-hidden="true" />
+      </div>
     </div>
   );
 }

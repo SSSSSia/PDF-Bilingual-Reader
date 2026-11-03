@@ -29,6 +29,43 @@ import { useDocThumbnails } from "../hooks/useDocThumbnails";
 import type { DocMeta } from "../types";
 import LoadingSpinner from "./common/LoadingSpinner";
 
+/** 文献库每页条数。0 = 全部放在一页。偏好走 localStorage，不进 config.json。 */
+const LIBRARY_PAGE_SIZE_KEY = "pdf-reader.libraryPageSize";
+const LIBRARY_PAGE_SIZES = [12, 24, 48] as const;
+
+function loadLibraryPageSize(): number {
+  try {
+    const raw = localStorage.getItem(LIBRARY_PAGE_SIZE_KEY);
+    if (raw === "all") return 0;
+    const n = Number(raw);
+    if ((LIBRARY_PAGE_SIZES as readonly number[]).includes(n)) return n;
+  } catch {
+    /* localStorage 不可用 → 默认 12 */
+  }
+  return 12;
+}
+
+function saveLibraryPageSize(n: number): void {
+  try {
+    localStorage.setItem(LIBRARY_PAGE_SIZE_KEY, n === 0 ? "all" : String(n));
+  } catch {
+    /* 持久化失败不影响本页翻页 */
+  }
+}
+
+/** 页码按钮：总页数少时全列，多时只留当前页前后和首尾。 */
+function pageWindow(current: number, total: number): (number | "gap")[] {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const items: (number | "gap")[] = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  if (start > 2) items.push("gap");
+  for (let i = start; i <= end; i++) items.push(i);
+  if (end < total - 1) items.push("gap");
+  items.push(total);
+  return items;
+}
+
 /**
  * 文献库：
  * - 左侧边栏（Layout/Sidebar）负责导航与文件夹分组，本页负责网格内容；
@@ -57,6 +94,10 @@ export default function MainPage() {
   const [deletingDoc, setDeletingDoc] = useState<DocMeta | null>(null);
   // 重新翻译确认目标（按当前设置里的模型重跑；模型未变则命中旧译文）
   const [retranslateDoc, setRetranslateDoc] = useState<DocMeta | null>(null);
+  // 本次重跑哪一条：双语对照 = BabelDOC 对照 PDF；重排版 = 自研管线
+  const [retranslateWhich, setRetranslateWhich] = useState<
+    "babeldoc" | "typeset"
+  >("babeldoc");
   // 扩展：打开文献时发现后端仍在翻译 → 提示接管
   const [attachPrompt, setAttachPrompt] = useState<{
     jobId: string;
@@ -69,6 +110,9 @@ export default function MainPage() {
   // → 确认后重新提取并复用译文缓存
   const [reextract, setReextract] = useState<{ doc: DocMeta } | null>(null);
   const [query, setQuery] = useState("");
+  const [pageSize, setPageSize] = useState(loadLibraryPageSize);
+  const [page, setPage] = useState(1);
+  const gridRef = useRef<HTMLUListElement>(null);
   // 「移动到文件夹」菜单当前展开的文档（null = 关闭）
   const [menuDoc, setMenuDoc] = useState<DocMeta | null>(null);
   // 行内重命名——卡片标题变输入框
@@ -332,6 +376,30 @@ export default function MainPage() {
     return folderDocs.filter((d) => d.title.toLowerCase().includes(q));
   }, [folderDocs, query]);
 
+  const pageCount =
+    pageSize === 0 || filtered.length === 0
+      ? 1
+      : Math.ceil(filtered.length / pageSize);
+  const safePage = Math.min(page, pageCount);
+  const visibleDocs = useMemo(() => {
+    if (pageSize === 0) return filtered;
+    const start = (safePage - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, pageSize, safePage]);
+
+  const goPage = (n: number) => {
+    setPage(Math.min(pageCount, Math.max(1, n)));
+    gridRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+  };
+
+  useEffect(() => {
+    setPage(1);
+  }, [folderId]);
+
+  useEffect(() => {
+    if (page > pageCount) setPage(pageCount);
+  }, [page, pageCount]);
+
   const hasDocs = folderDocs.length > 0;
 
   return (
@@ -454,10 +522,35 @@ export default function MainPage() {
       {/* 计数 + 搜索行：有文献，或文件夹视图（空文件夹也显示，避免整页空白） */}
 
       {(hasDocs || (loaded && currentFolder)) && (
-        <div className="mt-5 flex items-center justify-between gap-4">
-          <p className="shrink-0 text-sm text-slate-500 dark:text-slate-400">
-            共 {folderDocs.length} 篇文献
-          </p>
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="shrink-0 text-sm text-slate-500 dark:text-slate-400">
+              共 {folderDocs.length} 篇文献
+            </p>
+            {hasDocs && (
+              <label className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400">
+                每页
+                <select
+                  aria-label="每页文献数量"
+                  value={pageSize === 0 ? "all" : String(pageSize)}
+                  onChange={(e) => {
+                    const next = e.target.value === "all" ? 0 : Number(e.target.value);
+                    setPageSize(next);
+                    saveLibraryPageSize(next);
+                    setPage(1);
+                  }}
+                  className="input-field !w-[5.5rem]"
+                >
+                  {LIBRARY_PAGE_SIZES.map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                  <option value="all">全部</option>
+                </select>
+              </label>
+            )}
+          </div>
           <div className="relative w-56 sm:w-64">
             <svg
               viewBox="0 0 24 24"
@@ -475,7 +568,10 @@ export default function MainPage() {
             <input
               type="search"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPage(1);
+              }}
               placeholder="搜索文献"
               aria-label="搜索文献"
               className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-400"
@@ -547,8 +643,11 @@ export default function MainPage() {
       {/* 文献网格：小尺寸居中首页缩略图卡片（3 列） */}
 
       {hasDocs && filtered.length > 0 && (
-        <ul className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {filtered.map((d) => (
+        <ul
+          ref={gridRef}
+          className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
+        >
+          {visibleDocs.map((d) => (
             <li key={d.doc_id} className="group relative">
               {/* 卡片主体（div+role：内部还要放「⋯」按钮，避免 button 嵌套） */}
 
@@ -705,6 +804,9 @@ export default function MainPage() {
                           setError("源 PDF 已不在库内，无法重新翻译");
                           return;
                         }
+                        setRetranslateWhich(
+                          d.reader === "babeldoc" ? "babeldoc" : "typeset",
+                        );
                         setRetranslateDoc(d);
                       }}
                       className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-slate-700 transition-colors duration-150 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700"
@@ -795,6 +897,61 @@ export default function MainPage() {
             </li>
           ))}
         </ul>
+      )}
+
+      {hasDocs && filtered.length > 0 && pageSize !== 0 && pageCount > 1 && (
+        <nav
+          aria-label="文献分页"
+          className="mt-4 flex flex-wrap items-center justify-between gap-3"
+        >
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            第 {(safePage - 1) * pageSize + 1}–{Math.min(safePage * pageSize, filtered.length)} 篇
+          </p>
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              className="btn-secondary h-8 px-2.5 text-xs"
+              disabled={safePage <= 1}
+              onClick={() => goPage(safePage - 1)}
+            >
+              上一页
+            </button>
+            {pageWindow(safePage, pageCount).map((item, i) =>
+              item === "gap" ? (
+                <span
+                  key={`gap-${i}`}
+                  className="px-1 text-sm text-slate-400"
+                  aria-hidden="true"
+                >
+                  …
+                </span>
+              ) : (
+                <button
+                  key={item}
+                  type="button"
+                  aria-label={`第 ${item} 页`}
+                  aria-current={item === safePage ? "page" : undefined}
+                  onClick={() => goPage(item)}
+                  className={`h-8 min-w-8 rounded-lg px-2 text-sm tabular-nums transition-colors duration-150 ${
+                    item === safePage
+                      ? "bg-blue-600 font-medium text-white"
+                      : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  {item}
+                </button>
+              ),
+            )}
+            <button
+              type="button"
+              className="btn-secondary h-8 px-2.5 text-xs"
+              disabled={safePage >= pageCount}
+              onClick={() => goPage(safePage + 1)}
+            >
+              下一页
+            </button>
+          </div>
+        </nav>
       )}
 
       {/* 空文件夹：虚线空态提示（计数/搜索行已在上方显示） */}
@@ -924,17 +1081,19 @@ export default function MainPage() {
         onCancel={() => setReextract(null)}
       />
 
-      {/* 重新翻译：按当前设置中的模型重跑。缓存键含模型，
-          换过模型才会真正请求接口；没换则秒开已有译文。 */}
+      {/* 重新翻译：每次自选重跑哪一条。缓存键含模型，
+          换过模型才会真正请求接口；没换则秒开已有译文。另一条不动。 */}
 
       <ConfirmDialog
         open={retranslateDoc !== null}
+        wide
         title={`重新翻译「${retranslateDoc?.title ?? ""}」`}
-        description="使用设置里当前的翻译模型重新生成译文。模型或目标语言与上次不同时才会重新请求接口；未更换则沿用已有译文，不重复计费。"
+        description="按设置里当前的模型重做所选的那一份。模型或目标语言与上次相同则沿用已有结果，不重复计费。另一份保持不动。"
         confirmText="重新翻译"
         cancelText="取消"
         onConfirm={() => {
           const doc = retranslateDoc;
+          const which = retranslateWhich;
           setRetranslateDoc(null);
           if (!doc?.file_path) return;
           const { configLoaded, isConfigured } = useConfigStore.getState();
@@ -952,7 +1111,7 @@ export default function MainPage() {
           }
           // 丢掉这篇的旧阅读会话，避免页签仍停在换模型前的译文上
           useSessionsStore.getState().remove(doc.doc_id);
-          if (doc.reader === "babeldoc") {
+          if (which === "babeldoc") {
             navigatedRef.current = true;
             void useBabelDocStore
               .getState()
@@ -975,7 +1134,61 @@ export default function MainPage() {
           });
         }}
         onCancel={() => setRetranslateDoc(null)}
-      />
+      >
+        <div
+          role="radiogroup"
+          aria-label="重新翻译的内容"
+          className="mt-3 space-y-2"
+        >
+          {(
+            [
+              {
+                id: "babeldoc" as const,
+                title: "双语对照",
+                desc: "重新生成原版排版的对照 PDF",
+              },
+              {
+                id: "typeset" as const,
+                title: "重排版",
+                desc: "重新提取并翻译，左右对照、紧跟和点击翻译共用这一份",
+              },
+            ] as const
+          ).map((o) => {
+            const active = retranslateWhich === o.id;
+            return (
+              <button
+                key={o.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                onClick={() => setRetranslateWhich(o.id)}
+                className={`flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors duration-150 ${
+                  active
+                    ? "border-blue-500 bg-blue-50/70 dark:border-blue-400 dark:bg-blue-900/20"
+                    : "border-slate-200 hover:border-blue-300 dark:border-slate-600 dark:hover:border-blue-500"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`mt-0.5 h-4 w-4 shrink-0 rounded-full border-2 ${
+                    active
+                      ? "border-blue-600 bg-blue-600 ring-2 ring-white ring-inset dark:border-blue-400 dark:bg-blue-400 dark:ring-slate-800"
+                      : "border-slate-300 bg-white dark:border-slate-500 dark:bg-slate-700"
+                  }`}
+                />
+                <span>
+                  <span className="block text-sm font-medium text-slate-900 dark:text-slate-100">
+                    {o.title}
+                  </span>
+                  <span className="mt-0.5 block text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                    {o.desc}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </ConfirmDialog>
 
       {/* 删除文献：二次确认（清理索引条目/快照图/库内副本，翻译缓存保留） */}
 

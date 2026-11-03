@@ -4,6 +4,8 @@ import { useUiStore, effectiveZoom } from "../stores/uiStore";
 import { useZoomWheel } from "../hooks/useZoomWheel";
 import { usePdfDocument } from "../hooks/usePdfDocument";
 import { useLazyPage, type PageLayout } from "../hooks/useLazyPage";
+import { useReadingPosition } from "../hooks/useReadingPosition";
+import { readingPosKey } from "../lib/readingPosition";
 import MarkdownText from "./common/MarkdownText";
 import BlockTranslateButton from "./common/BlockTranslateButton";
 import FormulaButton from "./common/FormulaButton";
@@ -45,6 +47,39 @@ export default function OriginalReader() {
   const { pdf, error } = usePdfDocument(filePath);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [wrapW, setWrapW] = useState(0);
+  const docId = usePdfStore((s) => s.filePath || s.sessionKey);
+  // 页框先于懒渲染备好，占位高度与 fit-width 公式一致，恢复滚动才不会落在页顶
+  const [boxed, setBoxed] = useState<{
+    pdf: unknown;
+    map: Map<number, { w: number; h: number }>;
+  } | null>(null);
+  useEffect(() => {
+    if (!pdf) return;
+    let cancel = false;
+    const n = pdf.numPages as number;
+    (async () => {
+      const map = new Map<number, { w: number; h: number }>();
+      try {
+        for (let i = 1; i <= n; i++) {
+          const page = await pdf.getPage(i);
+          const vp = page.getViewport({ scale: 1 });
+          map.set(i, { w: vp.width as number, h: vp.height as number });
+        }
+      } catch {
+        /* 页框失败则退回固定占位，位置只能近似 */
+      }
+      if (!cancel) setBoxed({ pdf, map });
+    })();
+    return () => {
+      cancel = true;
+    };
+  }, [pdf]);
+  const pageBox = boxed && boxed.pdf === pdf ? boxed.map : null;
+  useReadingPosition(
+    wrapRef,
+    docId ? readingPosKey(docId, "original_click") : null,
+    !!pageBox && wrapW > 0 && pages.length > 0,
+  );
 
   // 视口宽度跟踪（fit-width 基准）
   useEffect(() => {
@@ -109,7 +144,7 @@ export default function OriginalReader() {
         </div>
       )}
 
-      {pdf && (
+      {pdf && pageBox && wrapW > 0 && (
         /* 页面列容器显式宽度 = fit-width × zoom（每页 CSS 宽度公式相同，
            * 可直接算出，不必等懒渲染）——滚动区域宽度由显式宽度决定，
            * 放大超宽时横向滚动必然可用（实测反馈：溢出传播
@@ -117,19 +152,27 @@ export default function OriginalReader() {
            * zoom=1 时宽 = wrapW-16 < 容器宽，居中且完整显示。 */
         <div
           className="mx-auto px-4 pb-16 pt-3"
-          style={{ width: wrapW > 0 ? (wrapW - 48) * liveZoom + 32 : undefined }}
+          style={{ width: (wrapW - 48) * liveZoom + 32 }}
         >
-          {pages.map((p) => (
-            <OriginalPage
-              key={p.page}
-              pdf={pdf}
-              pageNo={p.page + 1}
-              overlays={overlaysByPage.get(p.page) ?? []}
-              wrapW={wrapW}
-              liveZoom={liveZoom}
-              renderZoom={renderScale}
-            />
-          ))}
+          {pages.map((p) => {
+            const base = pageBox.get(p.page + 1);
+            const reserveH =
+              base && base.w > 0
+                ? ((wrapW - 48) / base.w) * liveZoom * base.h + 28
+                : undefined;
+            return (
+              <OriginalPage
+                key={p.page}
+                pdf={pdf}
+                pageNo={p.page + 1}
+                overlays={overlaysByPage.get(p.page) ?? []}
+                wrapW={wrapW}
+                liveZoom={liveZoom}
+                renderZoom={renderScale}
+                reserveH={reserveH}
+              />
+            );
+          })}
         </div>
       )}
       </div>
@@ -148,6 +191,7 @@ function OriginalPage({
   wrapW,
   liveZoom,
   renderZoom,
+  reserveH,
 }: {
   pdf: any;
   pageNo: number;
@@ -155,6 +199,7 @@ function OriginalPage({
   wrapW: number;
   liveZoom: number;
   renderZoom: number;
+  reserveH?: number;
 }) {
   // 懒渲染逻辑抽至 useLazyPage
   const { holderRef, canvasRef, layout, rotated } = useLazyPage({
@@ -171,8 +216,9 @@ function OriginalPage({
   return (
     <div
       ref={holderRef}
+      data-read-anchor={String(pageNo)}
       className="relative mb-6"
-      style={{ minHeight: layout ? layout.h * factor + 28 : 920 }}
+      style={{ minHeight: layout ? layout.h * factor + 28 : reserveH ?? 920 }}
       onMouseDown={() => setSelected(null)}
     >
       <div

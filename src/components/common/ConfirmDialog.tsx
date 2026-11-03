@@ -1,14 +1,18 @@
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 interface Props {
   open: boolean;
   title: string;
   description?: string;
+  /** 说明与按钮之间的附加内容（如重新翻译的模式选择） */
+  children?: ReactNode;
   confirmText?: string;
   cancelText?: string;
   /** 危险操作（删除等）确认按钮用红色 */
   danger?: boolean;
+  /** 内容较宽时用 */
+  wide?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -26,9 +30,11 @@ export default function ConfirmDialog({
   open,
   title,
   description,
+  children,
   confirmText = "确认",
   cancelText = "取消",
   danger = false,
+  wide = false,
   onConfirm,
   onCancel,
 }: Props) {
@@ -53,7 +59,9 @@ export default function ConfirmDialog({
       aria-label={title}
     >
       <div
-        className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-800"
+        className={`w-full rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-800 ${
+          wide ? "max-w-md" : "max-w-sm"
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -64,6 +72,7 @@ export default function ConfirmDialog({
             {description}
           </p>
         )}
+        {children}
         <div className="mt-5 flex justify-end gap-2">
           <button onClick={onCancel} className="btn-secondary">
             {cancelText}

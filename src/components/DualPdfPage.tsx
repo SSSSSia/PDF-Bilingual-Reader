@@ -7,6 +7,8 @@ import { logFrontend } from "../lib/bridge";
 import { useUiStore, effectiveZoom } from "../stores/uiStore";
 import { useZoomWheel } from "../hooks/useZoomWheel";
 import { usePdfDocument } from "../hooks/usePdfDocument";
+import { useReadingPosition } from "../hooks/useReadingPosition";
+import { readingPosKey } from "../lib/readingPosition";
 import LoadingSpinner from "./common/LoadingSpinner";
 
 /**
@@ -387,6 +389,36 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [wrapW, setWrapW] = useState(0);
   const { pdf, error } = usePdfDocument(dualPath);
+  const docId = usePdfStore((s) => s.filePath || s.sessionKey);
+  // 页高（scale=1 的 pt）先于栅格备好：未渲染页高度为 0 时，滚到后面的页
+  // 没有占位，离开再回来只能停在页顶。
+  const [boxed, setBoxed] = useState<{ pdf: unknown; hs: number[] } | null>(
+    null,
+  );
+  useEffect(() => {
+    if (!pdf) return;
+    let cancel = false;
+    const n = pdf.numPages as number;
+    (async () => {
+      const hs: number[] = [];
+      for (let i = 1; i <= n; i++) {
+        const page = await pdf.getPage(i);
+        hs.push(page.getViewport({ scale: 1 }).height as number);
+      }
+      if (!cancel) setBoxed({ pdf, hs });
+    })();
+    return () => {
+      cancel = true;
+    };
+  }, [pdf]);
+  const pageH = boxed && boxed.pdf === pdf ? boxed.hs : null;
+  const pageCount = pdf?.numPages ?? 0;
+  const layoutReady = !!pageH && pageCount > 0 && pageH.length === pageCount;
+  useReadingPosition(
+    wrapRef,
+    docId ? readingPosKey(docId, "original_bilingual") : null,
+    layoutReady,
+  );
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -683,8 +715,6 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
     };
   }, []);
 
-  const pageCount = pdf?.numPages ?? 0;
-
   return (
     <div ref={zoomRef} className="flex h-full min-h-0 flex-col">
       <div
@@ -704,20 +734,21 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
             正在加载双语 PDF…
           </div>
         )}
-        {pdf && pageCount > 0 && (
+        {pdf && pageH && pageH.length === pageCount && (
           <div
             className="mx-auto px-4 pb-16 pt-3"
             style={{
               width: wrapW > 0 ? (wrapW - 48) * liveZoom + 32 : undefined,
             }}
           >
-            {Array.from({ length: pageCount }, (_, i) => (
+            {pageH.map((h, i) => (
               <LazyPageCanvas
                 key={i}
                 pdf={pdf}
                 pageNo={i + 1}
                 scale={renderScale}
                 liveZoom={liveZoom}
+                reserveH={Math.floor(h * renderScale) * (liveZoom / renderScale)}
               />
             ))}
           </div>
@@ -824,6 +855,7 @@ function LazyPageCanvas({
   pageNo,
   scale,
   liveZoom,
+  reserveH,
 }: {
   pdf: any;
   pageNo: number;
@@ -831,6 +863,8 @@ function LazyPageCanvas({
   scale: number;
   /** 实时值（uiStore.zoom 相）：驱动位图 transform 拉伸 */
   liveZoom: number;
+  /** 栅格完成前的布局高度（与 rendered.h × factor 同一公式），滚动几何不随懒渲染跳动 */
+  reserveH: number;
 }) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -941,8 +975,9 @@ function LazyPageCanvas({
   return (
     <div
       ref={wrapRef}
+      data-read-anchor={String(pageNo)}
       className="mb-4 flex justify-center"
-      style={{ height: rendered ? rendered.h * factor : undefined }}
+      style={{ height: reserveH }}
     >
       {/* 贴合层：宽度由 canvas 撑起；pdfjs v6 TextLayer.render 会整体
           重写 textLayer 的 inline style，其宽高公式依赖 --total-scale-factor
