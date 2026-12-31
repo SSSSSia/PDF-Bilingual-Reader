@@ -67,6 +67,20 @@ def _is_math_token(tok: str) -> bool:
     return bool(_MACRO.search(core))
 
 
+# 只识别词边界处成对的强调符。内部下划线仍属于下标或标识符。
+_EMPHASIS = re.compile(
+    r"(?<![\w\\`])(_{1,2})(?![\s_])((?:[^_\n`]|(?<=\w)_(?=\w))+)(?<!\s)\1(?![\w`])"
+)
+
+
+def _without_emphasis(match: re.Match) -> str:
+    body = match[2]
+    # 短变量（_x_）、带上下标的碎片和双下划线标识保留原有保护。
+    if not re.search(r"[^\W\d_]{2}", body) or (match[1] == "__" and body.isidentifier()):
+        return match[0]
+    return body
+
+
 def protect_formulas(text: str) -> tuple[str, object]:
     """两级公式保护，返回 (保护后文本, restore 函数)。
 
@@ -77,8 +91,10 @@ def protect_formulas(text: str) -> tuple[str, object]:
     text, r1 = protect_math(text)
     store: list[str] = []
     out_tokens: list[str] = []
-    for tok in text.split(" "):
-        if tok and _is_math_token(tok):
+    # 去掉强调符的副本只用于判断是否为公式。实际发送和回填保留原 Markdown。
+    visible = _EMPHASIS.sub(_without_emphasis, text) if "_" in text else text
+    for tok, check in zip(text.split(" "), visible.split(" "), strict=True):
+        if check and _is_math_token(check):
             store.append(tok)
             out_tokens.append(f"[[F{len(store) - 1}]]")
         else:
@@ -252,6 +268,31 @@ def normalize_math_letters(text: str) -> str:
         unicodedata.normalize("NFKC", c) if 0x1D400 <= ord(c) <= 0x1D7FF else c
         for c in text
     )
+
+
+_EMAIL = re.compile(r"(?:mailto:)?[\w.+%-]+@(?:[\w-]+\.)+[a-z]{2,}", re.I | re.ASCII)
+_PAGE_RANGE = re.compile(r"^(?:pp?\.?\s*)?\d+\s*[-‐‑‒–—−]\s*\d+[.,;]?\s*", re.I)
+_LINK_OR_DOI = re.compile(
+    r"(?:(?:https?://|www\.)(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#][\w.~:/?#@!$&'*+,;=%-]*)?"
+    r"|(?:(?:https?://)?(?:dx\.)?doi\.org/\s*|doi\s*:\s*)?10\.\d{4,9}/[\w.()/:;-]+)",
+    re.I | re.ASCII,
+)
+
+
+def is_standalone_metadata(text: str) -> bool:
+    """整段只有邮箱、网址或 DOI（可带页码范围）时保留原文，含说明文字的照常翻译。"""
+    if not text or not any(c in text for c in ("@", "/", "＠", "／", "www.", "WWW.")):
+        return False
+    # 仅用于判断，不修改原文或缓存键。不能删除内部空白，否则会误吞相邻正文。
+    value = unicodedata.normalize("NFKC", text).strip()
+    value = re.sub(r"^#{1,6}\s+", "", value)
+    value = _PAGE_RANGE.sub("", value)
+    link = re.fullmatch(r"\[([^\]]+)\]\((\S+)\)", value)
+    if link:
+        # 有意义的 Markdown 链接标题仍需翻译。
+        value = link[1].strip()
+    value = value.strip(" \t\r\n[]<>()【】.,;。")
+    return bool(_EMAIL.fullmatch(value) or _LINK_OR_DOI.fullmatch(value))
 
 
 def is_formula_block(md: str) -> bool:

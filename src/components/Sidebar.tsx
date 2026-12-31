@@ -13,7 +13,7 @@ import ConfirmDialog from "./common/ConfirmDialog";
 export default function Sidebar() {
   const { docs, folders, fetchAll, createFolder, renameFolder, deleteFolder } =
     useLibraryStore();
-  const { config, isConfigured, configLoaded, setTheme: saveTheme } =
+  const { config, configLoaded, setTheme: saveTheme } =
     useConfigStore();
   const { theme, toggleTheme, setTheme } = useUiStore();
   const location = useLocation();
@@ -268,10 +268,12 @@ export default function Sidebar() {
       {/* 底部：Key 警示 + 设置 + 主题切换 */}
 
       <div className="space-y-0.5 border-t border-slate-200 px-3 py-3 dark:border-slate-700">
-        {configLoaded && config && !isConfigured && (
+        {configLoaded && config && (!config.translate?.api_key?.trim() || !config.ocr?.api_key?.trim()) && (
           <div className="mb-1 flex items-center gap-1.5 rounded-md bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-700 dark:bg-amber-900/30 dark:text-amber-400">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
-            请先配置 API Key
+            {!config.translate?.api_key?.trim()
+              ? "离线阅读 · 可添加本地 PDF"
+              : "未配置 OCR API Key，图片识别不可用"}
           </div>
         )}
         <NavLink to="/config" className={({ isActive }) => navCls(isActive)}>

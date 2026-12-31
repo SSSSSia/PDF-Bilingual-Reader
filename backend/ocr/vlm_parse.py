@@ -19,7 +19,7 @@
 
 防幻觉兜底（交叉校验降级；查全率/精确率双阈值）与
 快照插回在 parse_page_verified。
-缓存：原始解析结果存 ocr_key(pdf_hash, page, VLM_PARSE_MODEL)——调参
+缓存：原始解析结果按文件、页码、解析版本和服务模型区分，调参
 与回归重放时直接命中，免重打 API。
 """
 import asyncio
@@ -35,18 +35,22 @@ import httpx
 import pymupdf
 
 from ocr import siliconflow
+from ocr.reflow import bind_regions, column_gutter, inset_passage, page_lines, repair_page, restore_last_break
+from ocr.structure import FENCE, markdown_blocks, norm_split as _norm_split, promote_titles as _promote_titles
 from ocr.textlayer import (
     _column_reading_order,
     _figure_inner_text_rects,
+    _region_text_blocks,
     _insert_figures,
     _md_norm,
+    _section_level,
     _snapshot_figures,
     apply_font_evidence,
-    collect_font_evidence,
+    page_evidence,
     extract_page_md,
     MIN_TEXT_CHARS,
 )
-from cache.file_cache import ocr_key, read_cache, write_cache
+from cache.file_cache import ocr_key, ocr_profile, read_cache, write_cache
 
 # 双栏判定的通栏块阈值：与 textlayer._column_reading_order 同口径
 _COL_WIDE = 0.55
@@ -67,8 +71,8 @@ _CAPTION_LABELS = {"figure_caption", "table_caption"}
 
 # 标题编号前缀："4"/"4.1"/"3.2.1"——点分段数决定层级（学界通用约定，
 # 非个案特调）：单段号 → ##、两段 → ###、三段 → ####；页 0 最大 title
-# 单独判 #（文档标题）；无编号（"Abstract"/"C. GraphRAG"）→ ##。
-_TITLE_NUM = re.compile(r"^\s*(\d+(?:\.\d+)*)[\s.:)]?")
+# 单独判 #（文档标题）；附录用字母替代首级数字，无编号时取 ##。
+_TITLE_NUM = re.compile(r"^\s*(\d+(?:\.\d+)*|[A-Z](?:\.\d+)+)(?=[\s.:)]|$)")
 
 
 def _split_layout_regions(regions: list | None) -> dict:
@@ -94,7 +98,8 @@ def _split_layout_regions(regions: list | None) -> dict:
         elif label == _ABANDON_LABEL:
             out["abandon"].append(r)
         elif label == _TITLE_LABEL:
-            out["title"].append({"rect": r, "conf": float(reg.get("conf") or 0.0)})
+            out["title"].append({"rect": r, "conf": float(reg.get("conf") or 0.0),
+                                 "role": reg.get("role"), "order": reg.get("order")})
         elif label == _TEXT_LABEL:
             out["text"].append(r)
         elif label in _CAPTION_LABELS:
@@ -128,7 +133,7 @@ def _abandon_hit(para_norm: str, reg_norm: str) -> bool:
     return len(para_norm) >= 12 and para_norm in reg_norm
 
 
-def _drop_abandon_paragraphs(md: str, abandon_norms: list[str]) -> str:
+def _drop_abandon_paragraphs(md: str, abandon_norms: list[str], lines=None) -> str:
     """剔除命中 abandon 区域文本的输出段落（第三用）。
 
     遮罩与 truth 扣除之后仍可能有残留（遮罩边缘切半行、VLM 对遮罩边缘
@@ -136,92 +141,18 @@ def _drop_abandon_paragraphs(md: str, abandon_norms: list[str]) -> str:
     纯函数幂等；无区域时原样返回。"""
     if not md or not abandon_norms:
         return md
-    parts = re.split(r"(\n\s*\n)", md)
     out: list[str] = []
-    for para in parts:
-        if re.fullmatch(r"\n\s*\n", para or ""):
-            out.append(para)
-            continue
-        body = (para or "").strip()
-        if not body:
-            out.append(para)
-            continue
+    blocks = markdown_blocks(md)
+    for body in blocks:
         n = _md_norm(body)
-        if n and any(_abandon_hit(n, a) for a in abandon_norms):
-            out.append("")  # 剔除（保留分隔符占位，join 前收敛空段）
+        if not FENCE.match(body) and n and any(_abandon_hit(n, a) for a in abandon_norms):
             continue
         out.append(body)
-    return re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
+    if lines and out and out[-1] != blocks[-1]:
+        restore_last_break(out, lines)
+    return "\n\n".join(out)
 
 
-def _norm_split(body: str, tnorm: str) -> tuple[str, str] | None:
-    """按归一化前缀把 body 切成 (标题原文, 余文)；对不上返回 None。
-
-    逐字符对齐（_md_norm 逐字符 0/1 输出）：VLM 的空白/标点差异不影响
-    对齐，字母数字逐位必须相等（措辞漂移即放弃，宁可不拆不拆错）。"""
-    ti = 0
-    for i in range(len(body) + 1):
-        if ti >= len(tnorm):
-            return body[:i].rstrip(), body[i:].lstrip()
-        if i >= len(body):
-            return None
-        c = _md_norm(body[i])
-        if not c:
-            continue
-        if tnorm[ti] != c:
-            return None
-        ti += 1
-    return None
-
-
-def _promote_titles(md: str, layout_titles: list) -> str:
-    """版面 title 区域 → 输出段落标题提升+ run-in 拆分。
-
-    layout_titles 元素为 (norm, raw, level)。匹配纪律：
-    - 整段即标题（前缀互含 + 长度约束，apply_font_evidence 同款）→ 加 # 前缀；
-    - **run-in 拆分**：VLM 常把标题行与后续正文粘成一段（
-      "Abstract Retrieval-Augmented..."）——段落归一化前缀与标题区域文本
-      逐字符对齐（tnorm ≥6 字符）时，拆成「标题段 + 余文段」，几何证据
-      保驾护航（模型在页面上真的看到了这行标题），非文本猜测；
-    - 已是标题的段落跳过（幂等）；对齐失败原样返回。"""
-    if not md or not layout_titles:
-        return md
-    parts = re.split(r"(\n\s*\n)", md)
-    out: list[str] = []
-    for para in parts:
-        if re.fullmatch(r"\n\s*\n", para or ""):
-            out.append(para)
-            continue
-        body = (para or "").strip()
-        if not body:
-            out.append(para)
-            continue
-        if not body.startswith("#"):
-            n = _md_norm(body)
-            if n:
-                for tnorm, traw, level in layout_titles:
-                    if not tnorm:
-                        continue
-                    if tnorm.startswith(n[:24]) or (
-                        n.startswith(tnorm[:24]) and len(n) <= len(tnorm) + 20
-                    ):
-                        body = "#" * level + " " + body
-                        break
-                    if (
-                        len(n) > len(tnorm) + 20
-                        and len(tnorm) >= 6
-                        and n.startswith(tnorm[:24])
-                    ):
-                        split = _norm_split(body, tnorm)
-                        if split and split[1]:
-                            head, rest = split
-                            out.extend(
-                                ["#" * level + " " + head, "\n\n", rest]
-                            )
-                            body = None
-                            break
-        out.append(body if body is not None else "")
-    return "".join(out)
 
 # 原始解析结果的缓存伪模型名（cache/file_cache.ocr_key 的 model 位）。
 # 独立于 textlayer / 视觉 OCR 缓存；仅当解析协议（提示/重试策略）变化
@@ -300,6 +231,8 @@ def _render_png(
     doc = pymupdf.open(file_path)
     try:
         page = doc[pno]
+        if page.rotation:
+            page.set_rotation(0)  # 遮罩、分栏和模型均使用文字层的未旋转坐标
         for reg in mask_regions or []:
             page.draw_rect(pymupdf.Rect(reg), color=None, fill=(1, 1, 1))
         r = pymupdf.Rect(clip) & page.rect if clip else page.rect
@@ -327,19 +260,45 @@ def two_column(page) -> bool:
             lefts.append(r)
         elif r.x0 >= w / 2 - 5:
             rights.append(r)
-    if len(lefts) < 3 or len(rights) < 3:
-        return False
-    return max(r.x1 for r in lefts) <= min(r.x0 for r in rights) + 5
+    if len(lefts) >= 3 and len(rights) >= 3 and max(r.x1 for r in lefts) <= min(r.x0 for r in rights) + 5:
+        return True
+    return column_gutter(page_lines(page), w) is not None
 
 
-def _page_geometry(file_path: str, pno: int) -> tuple[float, float, bool]:
-    """(页宽, 页高, 是否双栏)——截断重发的切向选择用。"""
-    doc = pymupdf.open(file_path)
-    try:
+def _retry_clips(file_path: str, pno: int, masks=None) -> list[tuple]:
+    """截断重发时在实际栏间留白处切分。跨栏标题占用栏沟时改从行间切。"""
+    with pymupdf.open(file_path) as doc:
         page = doc[pno]
-        return page.rect.width, page.rect.height, two_column(page)
-    finally:
-        doc.close()
+        if page.rotation:
+            page.set_rotation(0)
+        w, h = page.rect.width, page.rect.height
+        lines = page_lines(page, [pymupdf.Rect(r) for r in masks or []])
+        gap = column_gutter(lines, w)
+        if gap is None and two_column(page):
+            gap = w / 2
+        if gap is not None and not any(ln.box.x0 < gap < ln.box.x1 for ln in lines):
+            left = max((ln.box.x1 for ln in lines if ln.box.x1 <= gap), default=0)
+            right = min((ln.box.x0 for ln in lines if ln.box.x0 >= gap), default=w)
+            mid = w / 2 if left + 2 <= w / 2 <= right - 2 else (left + right) / 2
+            pad = min(2, (right - left) / 2)
+            return [(0, 0, mid + pad, h), (mid - pad, 0, w, h)]
+
+        # 单栏或混排。优先取靠近中线且不穿字的行间空隙，保留两次重试的上限。
+        gaps = []
+        end = 0.
+        for ln in lines:
+            if end < ln.box.y0:
+                gaps.append((end, ln.box.y0))
+            end = max(end, ln.box.y1)
+        gaps.append((end, h))
+        cuts = []
+        for top, bottom in gaps:
+            pad = min(2, (bottom - top) / 2)
+            y = min(bottom - pad, max(top + pad, h / 2))
+            if pad > 0 and .3 * h <= y <= .7 * h:
+                cuts.append((abs(y - h / 2), y, pad))
+        _, mid, pad = min(cuts, default=(0, h / 2, 2))
+        return [(0, 0, w, mid + pad), (0, mid - pad, w, h)]
 
 
 async def _vlm_call(png: bytes, config: dict) -> tuple[str, str]:
@@ -405,13 +364,7 @@ async def parse_page(
     trunc = 0
     if reason == "length":
         trunc = 1
-        w, h, cols = await asyncio.to_thread(_page_geometry, file_path, pno)
-        # 双栏页左右对半、单栏页上下对半，中缝外扩 2pt 防切字
-        halves = (
-            [(0, 0, w / 2 + 2, h), (w / 2 - 2, 0, w, h)]
-            if cols
-            else [(0, 0, w, h / 2 + 2), (0, h / 2 - 2, w, h)]
-        )
+        halves = await asyncio.to_thread(_retry_clips, file_path, pno, mask_regions)
         parts = []
         for clip in halves:
             half_png = await asyncio.to_thread(
@@ -437,7 +390,7 @@ def _prepare(file_path: str, pno: int, image_dir: str | None, layout_regions=Non
     - 版面模型区域：table/figure 并入快照候选（无框表补位，
       回归用例）；abandon 区域三用数据在此采集（区域矩形 +
       区域文本 norm——遮罩渲染时由调用方拼接 regions+abandon）；
-      title 区域文本提取 + 编号深度定级（页 0 最大 title → #）；
+      题名与章节标题优先读取模型类别，旧模型按首页最大标题估算题名；
     - 快照必须先于遮罩渲染：_figure_regions 依赖 cluster_drawings，
       先画白底矩形会把遮罩本身当成绘图簇；
     - truth = 文本层字符流扣除快照区域与 abandon 区域内部文本（图注
@@ -452,6 +405,9 @@ def _prepare(file_path: str, pno: int, image_dir: str | None, layout_regions=Non
             # 目录必须存在：pix.save 对不存在的目录抛错（extract_pages
             # 同款兜底，曾把快照管线静默打空的实测踩坑）
             os.makedirs(image_dir, exist_ok=True)
+        page = doc[pno]
+        if page.rotation:
+            page.set_rotation(0)
         lr = _split_layout_regions(layout_regions)
         refs, snap_regions = (
             _snapshot_figures(
@@ -466,16 +422,17 @@ def _prepare(file_path: str, pno: int, image_dir: str | None, layout_regions=Non
             if image_dir
             else ([], [])
         )
-        page = doc[pno]
-        inner = _figure_inner_text_rects(page, snap_regions) if snap_regions else []
+        raw_blocks = _region_text_blocks(page, snap_regions + lr["abandon"])
+        inner = _figure_inner_text_rects(page, snap_regions, raw_blocks) if snap_regions else []
+        lines, gutter, fonts = page_evidence(page, pno == 0, inner + lr["abandon"] + lr["fig"])
+        bound = bind_regions(lines, layout_regions)
         # abandon 区域文本（输出剔除的匹配基准）
         abandon_norms = []
         for r in lr["abandon"]:
             a = _md_norm(page.get_text("text", clip=r))
             if a:
                 abandon_norms.append(a)
-        # title 区域 → (norm, raw, level)；页 0 最大 title 判文档标题级。
-        # raw 保留区域原文（run-in 拆分需要真实字符做切分点）
+        # 有明确角色时区分论文题名和段落标题。老模型才用面积估算首页题名。
         layout_titles: list[tuple[str, str, int]] = []
         if lr["title"]:
             largest = (
@@ -484,13 +441,21 @@ def _prepare(file_path: str, pno: int, image_dir: str | None, layout_regions=Non
                 else None
             )
             for t in lr["title"]:
-                raw = page.get_text("text", clip=t["rect"]).strip()
+                rows = bound.get(t["order"])
+                raw = (" ".join(ln.text for ln in rows) if rows
+                       else page.get_text("text", clip=t["rect"]).strip())
                 tn = _md_norm(raw)
                 if not tn:
                     continue
-                layout_titles.append((tn, raw, _title_level(raw, t is largest)))
+                main_title = t["role"] == "doc_title" if t["role"] else t is largest
+                # 模型有时将独立引文当成小节。保留目录、编号、强调字体和题名信号。
+                if (rows and t["role"] == "paragraph_title" and not _section_level(raw)
+                        and tn not in dict(fonts.get("headings", ()))
+                        and inset_passage(rows, lines, gutter, fonts.get("body_size", 0))):
+                    continue
+                layout_titles.append((tn, raw, _title_level(raw, main_title)))
         parts = []
-        for b in page.get_text("blocks"):
+        for b in raw_blocks:
             r = pymupdf.Rect(b[:4])
             # inner 里的矩形就是被剔除块自身的 bbox（_figure_inner_text_rects
             # 按块主体 60% 落在区域内筛选），重叠 ≥60% 即同一块；abandon
@@ -507,15 +472,12 @@ def _prepare(file_path: str, pno: int, image_dir: str | None, layout_regions=Non
             parts.append(b[4] if len(b) > 4 else "")
         truth = "".join(parts)
         raw_text_len = len(page.get_text("text").strip())
-        # 兜底证据：版面信号缺席（运行时缺失/worker 失败/工具直调）
-        # 才采集字号证据——layout_ok=True 时版面模型的「本页无标题」是
-        # 可信判定，字号规则不得越权覆盖
-        font_evidence = None
-        if layout_regions is None:
-            try:
-                font_evidence = collect_font_evidence(page, is_first_page=(pno == 0))
-            except Exception as e:  # noqa: BLE001 —— 证据采集失败=无兜底，不阻断
-                print(f"[vlm] p{pno + 1}: 字号证据采集失败（跳过兜底）: {e}")
+        font_evidence = fonts if layout_regions is None else None
+        # 同一份区域、顺序、段落及目录信号供本地预览和识别降级使用。
+        model_levels = {key: level for key, _, level in layout_titles}
+        sections = model_levels | dict(fonts.get("sections", []))
+        fallback_fonts = {**fonts, "sections": list(sections.items()),
+                          "headings": list((dict(fonts.get("headings", [])) | sections).items())}
         return {
             "scanned": raw_text_len < MIN_TEXT_CHARS and not refs,
             "refs": refs,
@@ -525,8 +487,13 @@ def _prepare(file_path: str, pno: int, image_dir: str | None, layout_regions=Non
             "layout_titles": layout_titles,
             "text_regions": lr["text"],
             "layout_ok": layout_regions is not None,
+            "layout_regions": layout_regions or [],
+            "fonts": fallback_fonts,
             "font_evidence": font_evidence,
-            "raw_blocks": page.get_text("blocks"),
+            "lines": lines,
+            "gutter": gutter,
+            "sections": fonts.get("sections", []),
+            "raw_blocks": raw_blocks,
             "truth": truth,
         }
     finally:
@@ -534,30 +501,32 @@ def _prepare(file_path: str, pno: int, image_dir: str | None, layout_regions=Non
 
 
 def _finalize_md(prep: dict, md: str) -> str:
-    """快照引用插回 + 双栏顺序几何兜底 + 版面区域消费。
+    """还原快照位置，按区域顺序和 PDF 行坐标修复段落并提升标题。
 
-    - 插回：几何配对用 PDF raw_blocks 的 caption 真实坐标（与 textlayer
-      同款 _insert_figures），在 VLM 输出里按 caption 文本定位插入点——
-      VLM 看得见快照区域外的 caption（遮罩只盖区域内），锚点天然存在；
-    - 顺序兜底：VLM 偶发整栏交换（A/B 实测 ：内容完整 bag
-      0.99、双栏整栏互换）。_column_reading_order 自带高置信门槛（全部
-      段落可定位坐标 + 左右各 ≥3 窄块 + 干净分栏沟），不满足即原样返回
-      ——兜底只会纠正、不会搅乱；
-    - abandon 段落剔除：遮罩/truth 扣除后的残留兜底（区域文本匹配）；
-    - title 提升编号定级；版面信号缺席（layout_ok=False）时落回
-      字号证据。"""
+    先用文本层匹配图注，再按全宽区块和分栏关系恢复阅读顺序。
+    若未能取得栏沟或排序模型信号，再尝试旧块级分栏。
+    页内能唯一匹配的书签与章节证据用于校对标题层级。
+    """
     if prep["refs"]:
         md = _insert_figures(
             md, prep["refs"], snap_regions=prep["regions"], raw_blocks=prep["raw_blocks"]
         )
-    md = _column_reading_order(
-        prep["raw_blocks"], md, col_rects=prep.get("text_regions")
-    )
-    md = _drop_abandon_paragraphs(md, prep.get("abandon_norms") or [])
-    if prep.get("layout_titles"):
-        md = _promote_titles(md, prep["layout_titles"])
-    elif not prep.get("layout_ok"):
-        md = apply_font_evidence(md, prep.get("font_evidence") or {})
+    titles = prep.get("layout_titles") or []
+    fonts = prep.get("font_evidence") or {}
+    levels = dict(fonts.get("headings") or [])
+    levels.update({key: level for key, _, level in titles})
+    levels.update(prep.get("sections") or [])
+    gutter = prep.get("gutter")
+    md = repair_page(md, prep.get("lines") or [], gutter, levels)
+    if gutter is None and not any(l.region_order is not None for l in prep.get("lines") or []):
+        md = _column_reading_order(
+            prep["raw_blocks"], md, col_rects=prep.get("text_regions")
+        )
+    md = _drop_abandon_paragraphs(md, prep.get("abandon_norms") or [], prep.get("lines"))
+    sections = [(key, "", level) for key, level in prep.get("sections") or []]
+    md = _promote_titles(md, titles + sections)
+    if not prep.get("layout_ok"):
+        md = apply_font_evidence(md, fonts)
     return md
 
 
@@ -567,10 +536,18 @@ def _textlayer_fallback(file_path: str, pno: int, image_dir: str | None, prep: d
     doc = pymupdf.open(file_path)
     try:
         return extract_page_md(
-            doc, file_path, pno, image_dir, prep["refs"], prep["regions"]
+            doc, file_path, pno, image_dir, prep["refs"], prep["regions"],
+            structure=prep if "fonts" in prep else None,
         )
     finally:
         doc.close()
+
+
+def local_page(file_path: str, pno: int, image_dir: str, regions=None) -> tuple[str, dict]:
+    """预览、纯文字层提取和旧页升级共用本地结构。此函数不做网络识别。"""
+    prep = _prepare(file_path, pno, image_dir, regions)
+    md = _textlayer_fallback(file_path, pno, image_dir, prep)
+    return _drop_abandon_paragraphs(md, prep["abandon_norms"], prep.get("lines")), prep
 
 
 async def parse_page_verified(
@@ -587,9 +564,7 @@ async def parse_page_verified(
     """数字页混合主路线（+++）：快照 → 遮罩解析 → 插回 → 交叉校验降级。
 
     layout：ocr.layout_model.LayoutProvider（版面模型信号源）。
-    None（回归工具/单页直调）或该页无产出（运行时缺失/失败/缓存空）时，
-    等价于无版面信号的既有行为——快照不含无框表补位、无遮罩扩展、
-    无标题提升，管线照常完成。
+    None 或该页无产出时，仍可用 PDF 书签、字号及坐标恢复标题和段落。
 
     返回：
       {"scanned": True}                          扫描页，调用方走视觉通道
@@ -614,7 +589,7 @@ async def parse_page_verified(
     if prep["scanned"]:
         return {"scanned": True}
 
-    raw_key = ocr_key(pdf_hash, pno, VLM_PARSE_MODEL)
+    raw_key = ocr_key(pdf_hash, pno, VLM_PARSE_MODEL, ocr_profile(config))
     raw = read_cache(cache_dir, raw_key)
     md_raw, trunc = (raw or {}).get("md", ""), (raw or {}).get("trunc", 0)
     fresh = False
@@ -703,7 +678,7 @@ async def parse_page_verified(
     reason = "empty" if not md_raw else ("no_truth" if not truth_n else "bag")
     # textlayer 降级输出同样消费 abandon 区域（其文本噪音规则追不上
     # 出版商套话形态，模型按区域判定与措辞无关）
-    md = _drop_abandon_paragraphs(md, prep.get("abandon_norms") or [])
+    md = _drop_abandon_paragraphs(md, prep.get("abandon_norms") or [], prep.get("lines"))
     return {
         "md": md,
         "source": "textlayer",

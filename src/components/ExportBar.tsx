@@ -4,6 +4,7 @@ import { useConfigStore } from "../stores/configStore";
 import { useUiStore } from "../stores/uiStore";
 import { useBabelDocStore } from "../stores/babeldocStore";
 import { exportBilingual, probeDualPdf, saveDualPdf } from "../utils/export";
+import { currentVersion } from "../lib/readerVersion";
 import ConfirmDialog from "./common/ConfirmDialog";
 
 /**
@@ -14,7 +15,7 @@ import ConfirmDialog from "./common/ConfirmDialog";
  * 「原版双语对照」模式生成（独立翻译整篇需数分钟），完成后回来导出。
  */
 export default function ExportBar() {
-  const { pages, file, filePath, setError } = usePdfStore();
+  const { pages, file, filePath, setError, sessionKey } = usePdfStore();
   const { config } = useConfigStore();
   const bdoc = useBabelDocStore();
   const setReaderMode = useUiStore((s) => s.setReaderMode);
@@ -24,7 +25,7 @@ export default function ExportBar() {
   const [needGen, setNeedGen] = useState(false);
 
   // 对照模式下 F5 后会话可能为空：文件路径回落到对照任务自带路径
-  const sourcePath = filePath || bdoc.filePath || "";
+  const sourcePath = filePath || (!sessionKey && bdoc.filePath) || "";
 
   const runPdf = async () => {
     if (!sourcePath) {
@@ -33,6 +34,11 @@ export default function ExportBar() {
     }
     setBusy(true);
     try {
+      const normalize = (path: string) => path.replace(/\\/g, "/").toLowerCase();
+      if (bdoc.phase === "done" && bdoc.dualPath && bdoc.filePath && normalize(bdoc.filePath) === normalize(sourcePath)) {
+        await saveDualPdf(bdoc.dualPath, file?.name ?? sourcePath);
+        return;
+      }
       const probe = await probeDualPdf(sourcePath);
       if (probe.cached && probe.dual_path) {
         await saveDualPdf(probe.dual_path, file?.name ?? sourcePath);
@@ -50,9 +56,10 @@ export default function ExportBar() {
     if (!pages.length) return;
     setBusy(true);
     try {
+      const { version } = currentVersion();
       await exportBilingual(pages, file?.name, {
-        source: config?.translate.source_language,
-        target: config?.translate.target_language,
+        source: version?.source_language ?? config?.translate.source_language,
+        target: version?.target_language ?? config?.translate.target_language,
       });
     } finally {
       setBusy(false);

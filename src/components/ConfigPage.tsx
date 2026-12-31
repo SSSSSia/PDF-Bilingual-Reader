@@ -1,9 +1,12 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { useConfigStore, SectionTest } from "../stores/configStore";
+import { useBabelDocStore } from "../stores/babeldocStore";
+import { useLibraryStore } from "../stores/libraryStore";
 import { AppConfig } from "../types";
 import { testApiConnection } from "../lib/bridge";
 import LoadingSpinner from "./common/LoadingSpinner";
+import LocalDataPanel from "./LocalDataPanel";
 
 /**
  * API 配置页 —— 交互逻辑参照 CadAgent 的 API 管理：
@@ -205,6 +208,7 @@ export default function ConfigPage() {
   const { config, saveConfig, loadConfig } = useConfigStore();
   const navigate = useNavigate();
   const [form, setForm] = useState<AppConfig | null>(null);
+  const [termsText, setTermsText] = useState("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -225,7 +229,9 @@ export default function ConfigPage() {
   }, [loadConfig]);
 
   useEffect(() => {
-    if (config) setForm(config);
+    if (!config) return;
+    setForm(config);
+    setTermsText(Object.entries(config.translate.terms ?? {}).map(([k, v]) => k + " = " + v).join("\n"));
   }, [config]);
 
   if (!form) return <LoadingSpinner />;
@@ -282,11 +288,28 @@ export default function ConfigPage() {
       setError("翻译服务需填写 API 地址与模型名称");
       return;
     }
+    const terms = new Map<string, string>();
+    for (const line of termsText.split("\n")) {
+      if (!line.trim()) continue;
+      const match = line.match(/^([^=＝\t]+)[=＝\t](.+)$/);
+      const key = match?.[1].trim();
+      const value = match?.[2].trim();
+      if (!key || !value || terms.has(key) || key.length > 120 || value.length > 200) {
+        setError("请检查重复、空白或过长的术语行「" + line.slice(0, 24) + "」");
+        return;
+      }
+      terms.set(key, value);
+    }
     setSaving(true);
     setError(null);
     setSaved(false);
     try {
-      await saveConfig(form);
+      await saveConfig({ ...form, translate: { ...form.translate, terms: Object.fromEntries(terms) } });
+      if (config?.translate.model !== form.translate.model || config.translate.api_url !== form.translate.api_url ||
+          config.translate.provider !== form.translate.provider) {
+        useBabelDocStore.getState().invalidate();
+        void useLibraryStore.getState().fetchAll().catch(() => {});
+      }
     } catch (e) {
       console.error("Save failed:", e);
       setError(e instanceof Error ? e.message : String(e));
@@ -387,6 +410,15 @@ export default function ConfigPage() {
           </div>
         </ApiSection>
 
+        <details className="card p-4" open={!!error && error.includes("术语") ? true : undefined}>
+          <summary className="cursor-pointer text-sm font-semibold">自定义术语表</summary>
+          <label htmlFor="personal-terms" className="my-2 block text-xs leading-5 text-slate-500 dark:text-slate-400">
+            每行填写一组“原词 = 译法”，也可从表格粘贴两列。保存后对重排版翻译生效，优先于自动术语。
+          </label>
+          <textarea id="personal-terms" className="input-field min-h-28" rows={5}
+            placeholder={"attention = 注意力\nembedding = 嵌入"}
+            value={termsText} onChange={(e) => { setSaved(false); setTermsText(e.target.value); }} />
+        </details>
         <div className="flex items-center gap-3">
           <button
             onClick={() => navigate(backTarget)}
@@ -417,6 +449,7 @@ export default function ConfigPage() {
           )}
         </div>
 
+        <LocalDataPanel />
         {/* AGPL 合规一行声明（应用无独立关于页，设置页为唯一落点） */}
 
         <p className="text-xs leading-relaxed text-slate-400 dark:text-slate-500">

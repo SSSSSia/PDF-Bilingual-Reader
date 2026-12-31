@@ -13,7 +13,7 @@ import TitleBar from "./TitleBar";
  * - <md 窄窗口降级顶栏仅在非阅读页保留（阅读页工具栏自带换行降级）。
  */
 export default function Layout({ children }: { children: React.ReactNode }) {
-  const { config, isConfigured, configLoaded, setTheme: saveTheme } =
+  const { config, configLoaded, setTheme: saveTheme } =
     useConfigStore();
   const { theme, toggleTheme, setTheme } = useUiStore();
   const location = useLocation();
@@ -83,10 +83,12 @@ export default function Layout({ children }: { children: React.ReactNode }) {
               </div>
               {/* 只在「已加载且确无 Key」时提示，避免启动加载瞬间误报 */}
 
-              {configLoaded && config && !isConfigured && (
+              {configLoaded && config && (!config.translate?.api_key?.trim() || !config.ocr?.api_key?.trim()) && (
                 <div className="flex items-center gap-1.5 border-t border-slate-200 px-4 py-1.5 text-xs font-medium text-amber-700 dark:border-slate-700 dark:text-amber-400">
                   <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
-                  请先配置 API Key
+                  {!config.translate?.api_key?.trim()
+                    ? "离线阅读 · 可查看已保存的文献"
+                    : "未配置 OCR API Key，图片识别不可用"}
                 </div>
               )}
             </nav>

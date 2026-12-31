@@ -8,9 +8,9 @@
 设计要点：
 - 隔离：BabelDOC 依赖重（onnx 等），装在项目根 .venv-babeldoc 独立 venv；
   子进程用该 venv 的 python 跑 worker，与主后端环境完全隔离。
-- 幂等缓存：产物目录 <cache>/babeldoc/<pdf_hash>/<model_slug>/，
+- 幂等缓存：产物目录 <cache>/babeldoc/<pdf_hash>/<服务与模型标识>/，
   dual PDF 已存在即视为命中，直接返回 done（复用 产物零成本重开）。
-- 同一 (pdf_hash, model) 已有 running 任务时幂等返回该任务。
+- 同一文件、模型、服务已有 running 任务时幂等返回该任务。
 - 安全：api_key 仅经 argv 传给 worker 子进程（BabelDOC 不支持环境变量读取），
   本模块所有日志/异常/任务表均不含 key。
 - 进度协议：worker stdout 逐行 JSON（见 babeldoc_worker.py 模块注释），
@@ -99,8 +99,29 @@ def _model_slug(model: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", model) or "default"
 
 
-def _output_dir(cache_dir: str, pdf_hash: str, model: str) -> str:
-    return os.path.join(cache_dir, "babeldoc", pdf_hash, _model_slug(model))
+def _output_dir(cache_dir: str, pdf_hash: str, config: dict) -> str:
+    from cache.file_cache import service_id, text_hash
+
+    model = (config.get("model") or "").strip()
+    profile = text_hash(service_id(config) + ":" + model)[:20]
+    return os.path.join(cache_dir, "babeldoc", pdf_hash, f"v2-{profile}-{_model_slug(model)[:32]}")
+
+
+def _alternate(out_dir: str, file_path: str) -> str:
+    """不同配置的对照只能由用户手动打开。旧版文件也保留此入口。"""
+    try:
+        with os.scandir(os.path.dirname(out_dir)) as entries:
+            candidates = sorted(
+                (item.stat().st_mtime, item.path) for item in entries
+                if item.is_dir(follow_symlinks=False) and item.path != out_dir
+            )
+        for _, folder in reversed(candidates):
+            found = _find_cached_dual(folder, file_path)
+            if found:
+                return found
+    except OSError:
+        pass
+    return ""
 
 
 def _dual_valid(dual_path: str, file_path: str | None = None) -> bool:
@@ -188,35 +209,68 @@ async def cancel(job_id: str) -> bool:
     job["status"] = "cancelled"
     job["finished_at"] = time.time()
     job["message"] = "已取消"
+    _sync_card(job, "interrupted")
     return True
 
 
 def _finish_register(job: dict) -> None:
-    """BabelDOC 上传模式的完成登记：该文档经 /api/library/import 以
-    reader=babeldoc + status=translating 入库，生成完成在此置 done，
-    文献卡随之可开（双保险：缓存命中路径同样调用）。普通导出（索引无
-    reader 标记或无记录）不动索引——导出不该改写既有文献的状态。"""
+    """新生成与缓存命中共用完成登记。"""
+    if job.get("status") not in ("error", "cancelled"):
+        _sync_card(job, "done")
+
+
+def _sync_card(job: dict, status: str) -> None:
+    """仅同步最新一次 BabelDOC 导入，普通导出和已完成的文献不受影响。"""
+    data_dir = job.get("_data_dir")
+    if not data_dir:
+        return
     try:
-        data_dir = job.get("_data_dir") or ""
-        doc_id = (job.get("pdf_hash") or "")[:16]
-        if not data_dir or not doc_id:
-            return
         import docs_index
 
-        doc = docs_index.get_doc(data_dir, doc_id)
-        if doc and doc.get("reader") == "babeldoc":
-            # upsert 是整条替换（仅 folder_id/translated_at 特判保留），
-            # 必须传全量记录，只改 status
-            docs_index.upsert_doc(data_dir, {**doc, "status": "done"})
-            logger.info("BabelDOC 上传模式完成登记 doc_id=%s", doc_id)
-    except Exception:  # noqa: BLE001 — 登记失败不影响导出结果本身
-        logger.exception("BabelDOC 完成登记失败 job_id=%s", job.get("job_id"))
+        pdf_hash = job.get("pdf_hash")
+        if pdf_hash:
+            doc = docs_index.get_doc(data_dir, pdf_hash[:16])
+        elif job.get("file_path"):
+            # 配置、运行时或源文件检查失败，尚无内容哈希，按入库路径定位。
+            path = os.path.normcase(os.path.abspath(job["file_path"]))
+            doc = next((d for d in docs_index.load_index(data_dir)
+                        if os.path.normcase(d.get("file_path") or "") == path), None)
+            pdf_hash = (doc or {}).get("pdf_hash")
+        else:
+            return
+        if (not doc or doc.get("reader") != "babeldoc" or doc.get("active_version")
+                or doc.get("status") in ("done", status)):
+            return
+        # 任务按创建顺序插入。旧子进程的延迟退出、重复启动被拒都不能改写新任务。
+        latest = next((j for j in reversed(_jobs.values())
+                       if j.get("_data_dir") == data_dir and j.get("pdf_hash") == pdf_hash), None)
+        if latest:
+            if job.get("job_id"):
+                if latest["job_id"] != job["job_id"]:
+                    return
+            elif (latest["status"] in ("pending", "running")
+                  or latest.get("created_at", 0) >= job["created_at"]):
+                return
+        docs_index.upsert_doc(data_dir, {**doc, "status": status})
+    except Exception:  # 登记失败不影响导出结果本身
+        logger.exception("BabelDOC 文献状态同步失败 job_id=%s", job.get("job_id"))
 
 
 async def start_export(
     file_path: str, translate_config: dict, cache_dir: str, data_dir: str = ""
 ) -> dict:
     """启动（或命中缓存/幂等复用）一个 BabelDOC 导出任务。失败抛 ValueError/FAQ。"""
+    started = time.time()
+    try:
+        return await _start_export(file_path, translate_config, cache_dir, data_dir)
+    except (OSError, ValueError):
+        _sync_card({"_data_dir": data_dir, "file_path": file_path, "created_at": started}, "failed")
+        raise
+
+
+async def _start_export(
+    file_path: str, translate_config: dict, cache_dir: str, data_dir: str
+) -> dict:
     file_path = (file_path or "").strip()
     if not file_path or not os.path.isfile(file_path):
         raise ValueError("文件不存在")
@@ -238,10 +292,11 @@ async def start_export(
             "BabelDOC 运行时缺失（正常安装包内自带）——请重新下载完整版安装包"
         )
 
-    from cache.file_cache import file_hash
+    from cache.file_cache import file_hash, service_id
 
     pdf_hash = await asyncio.to_thread(file_hash, file_path)
-    out_dir = _output_dir(cache_dir, pdf_hash, model)
+    service = service_id(translate_config)
+    out_dir = _output_dir(cache_dir, pdf_hash, translate_config)
 
     # 缓存命中：产物已存在且内容有效（零译文坏产物判未命中，走重新生成）
     cached_dual = await asyncio.to_thread(_find_cached_dual, out_dir, file_path)
@@ -268,11 +323,12 @@ async def start_export(
         _finish_register(job)
         return _public(job)
 
-    # 幂等：同一 (pdf_hash, model) 已有进行中任务则直接复用
+    # 幂等：同一份 PDF 使用同一服务和模型才可以重接管。
     for job in _jobs.values():
         if (
             job["pdf_hash"] == pdf_hash
             and job["model"] == model
+            and job.get("_service_id") == service
             and job["status"] in ("pending", "running")
         ):
             return _public(job)
@@ -296,6 +352,7 @@ async def start_export(
         "stage": "启动中",
         "message": "",
         "cached": False,
+        "_service_id": service,
         "file_path": file_path,
         "pdf_hash": pdf_hash,
         "model": model,
@@ -307,6 +364,7 @@ async def start_export(
         "_data_dir": data_dir,
     }
     _jobs[job_id] = job
+    _sync_card(job, "translating")
 
     # worker 诊断日志直接落盘（关键：绝不能用 PIPE 且不读——BabelDOC 日志
     # 写满 64KB 管道缓冲后 worker 会永久阻塞在 stderr 写上，表现为"假死"
@@ -315,13 +373,14 @@ async def start_export(
     log_path = os.path.join(out_dir, "worker.log")
     # 每次尝试截断重写（原为追加）：报错尾片段只含本次内容——追加模式下
     # 重试会把上次尝试的同款错误拼进 message（用户看到「重复两遍且开头截断」）
-    log_fh = open(log_path, "w", encoding="utf-8")
+    log_fh = None
     cmd = [
         runtime_python,
         _worker_path(),
         "--input", file_path,
         "--output-dir", out_dir,
         "--base-url", api_url,
+        "--service-id", service,
         "--api-key", api_key,   # 仅进 argv，绝不写日志/任务表
         "--model", model,
         "--qps", "6",           # 429：BabelDOC 内部 tenacity 重试兜底 + worker 应用层 qps 减半重跑（②）
@@ -330,6 +389,7 @@ async def start_export(
         "--lang-out", "zh",
     ]
     try:
+        log_fh = open(log_path, "w", encoding="utf-8")
         # 子进程强制 UTF-8 stdio：随包 runtime python 缺省按 ANSI（中文系统
         # GBK）写 stderr，而本端按 UTF-8 解码 worker.log——安装目录含中文时
         # 诊断信息整行变 U+FFFD（用户看到的 ◆◆◆）；顺带固定 stdout NDJSON
@@ -342,11 +402,13 @@ async def start_export(
             cwd=_project_root(),
             env=child_env,
         )
-    except OSError as e:
-        log_fh.close()
+    except (OSError, ValueError) as e:
+        if log_fh:
+            log_fh.close()
         job["status"] = "error"
         job["finished_at"] = time.time()
         job["message"] = f"无法启动 BabelDOC 子进程: {e}"
+        _sync_card(job, "failed")
         logger.exception("BabelDOC 子进程启动失败 job_id=%s", job_id)
         return _public(job)
 
@@ -369,7 +431,7 @@ async def _pump(job: dict, proc: subprocess.Popen) -> None:
         assert proc.stdout is not None
         while True:
             line = await asyncio.to_thread(proc.stdout.readline)
-            if not line:
+            if not line or job["status"] not in ("pending", "running"):
                 break
             try:
                 event = json.loads(line.decode("utf-8", "replace"))
@@ -413,6 +475,7 @@ async def _pump(job: dict, proc: subprocess.Popen) -> None:
                 job["status"] = "error"
                 job["message"] = str(event.get("error") or "未知错误")
                 job["finished_at"] = time.time()
+                _sync_card(job, "failed")
                 logger.error("BabelDOC 导出失败 job_id=%s: %s", job_id, job["message"])
 
         # stdout 关闭 = 进程即将退出；等退出码收敛最终状态
@@ -433,6 +496,8 @@ async def _pump(job: dict, proc: subprocess.Popen) -> None:
             job["message"] = "内部错误（进度读取异常）"
             job["finished_at"] = time.time()
     finally:
+        if job["status"] == "error":
+            _sync_card(job, "failed")
         fh = job.pop("_log_fh", None)
         if fh:
             try:
@@ -480,16 +545,17 @@ async def check_cached(file_path: str, translate_config: dict, cache_dir: str) -
     """
     file_path = (file_path or "").strip()
     model = (translate_config.get("model") or "").strip()
-    if not file_path or not os.path.isfile(file_path) or not model:
+    if not file_path or not os.path.isfile(file_path):
         return {"cached": False, "dual_path": "", "mono_path": ""}
 
     from cache.file_cache import file_hash
 
     pdf_hash = await asyncio.to_thread(file_hash, file_path)
-    out_dir = _output_dir(cache_dir, pdf_hash, model)
-    dual = await asyncio.to_thread(_find_cached_dual, out_dir, file_path)
+    out_dir = _output_dir(cache_dir, pdf_hash, translate_config)
+    dual = await asyncio.to_thread(_find_cached_dual, out_dir, file_path) if model else None
     return {
         "cached": bool(dual),
         "dual_path": dual or "",
         "mono_path": _find_cached_mono(out_dir) if dual else "",
+        "alternate_path": "" if dual else await asyncio.to_thread(_alternate, out_dir, file_path),
     }

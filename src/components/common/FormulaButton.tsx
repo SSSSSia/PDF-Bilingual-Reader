@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { usePdfStore } from "../../stores/pdfStore";
-import { useConfigStore } from "../../stores/configStore";
-import { recognizeBlockFormula, translateBlock } from "../../lib/bridge";
+import { currentReaderAccess, ReaderAccessContext, translationTarget } from "../../lib/readerVersion";
+import { recognizeBlockFormula } from "../../lib/bridge";
 import type { TextBlock } from "../../types";
 
 /**
@@ -22,17 +22,8 @@ export default function FormulaButton({ block }: { block: TextBlock }) {
     "idle",
   );
   const [errMsg, setErrMsg] = useState<string | null>(null);
-  const filePath = usePdfStore((s) => s.filePath);
-  const isLoading = usePdfStore((s) => s.isLoading);
-  const updateBlockTranslated = usePdfStore((s) => s.updateBlockTranslated);
-  const updateBlockOriginal = usePdfStore((s) => s.updateBlockOriginal);
-  const sourceLang = useConfigStore(
-    (s) => s.config?.translate.source_language || "zh",
-  );
-  const targetLang = useConfigStore(
-    (s) => s.config?.translate.target_language || "en",
-  );
-
+  const { filePath, recognitionIssue, translationIssue } = useContext(ReaderAccessContext);
+  const issue = recognitionIssue || (block.math_mixed ? translationIssue : "");
   /** 识别段坐标：多段块用 bboxes 逐段识别再拼接（混合块常跨段） */
   const segs =
     block.bboxes && block.bboxes.length > 0
@@ -42,18 +33,30 @@ export default function FormulaButton({ block }: { block: TextBlock }) {
         : [];
 
   const onClick = async () => {
-    if (!filePath || segs.length === 0) return;
+    if (!filePath || issue || !segs.length || state === "busy" || state === "translating") return;
+    const target = translationTarget();
     setState("busy");
     setErrMsg(null);
     try {
       const parts: string[] = [];
       for (const seg of segs) {
+        if (!target.isCurrent()) {
+          setState("idle");
+          return;
+        }
+        const access = currentReaderAccess();
+        const blocked = access.recognitionIssue || (block.math_mixed && access.translationIssue);
+        if (blocked) throw new Error(blocked);
         const { latex } = await recognizeBlockFormula(
           filePath,
           seg.page,
           seg.bbox,
         );
         if (latex.trim()) parts.push(latex.trim());
+      }
+      if (!target.isCurrent()) {
+        setState("idle");
+        return;
       }
       const markdown = parts.join("\n\n");
       if (!markdown) {
@@ -64,19 +67,13 @@ export default function FormulaButton({ block }: { block: TextBlock }) {
       // is_formula_block 的纯公式判定同阈值），需继续走翻译
       const words = markdown.match(/[A-Za-z]{2,}/g)?.length ?? 0;
       if (words < 10) {
-        updateBlockTranslated(block.page, block.block_id, markdown);
+        usePdfStore.getState().updateBlockTranslated(block.page, block.block_id, markdown);
         setState("idle");
         return;
       }
       setState("translating");
-      updateBlockOriginal(block.page, block.block_id, markdown);
-      const translated = await translateBlock(markdown, sourceLang, targetLang);
-      if (translated.trim()) {
-        updateBlockTranslated(block.page, block.block_id, translated);
-        setState("idle");
-      } else {
-        setState("err"); // 空译文：原文已替换，可重试翻译
-      }
+      await target.submit(block, markdown);
+      setState("idle");
     } catch (e) {
       console.error("公式识别失败:", e);
       setErrMsg(e instanceof Error ? e.message : String(e));
@@ -92,12 +89,12 @@ export default function FormulaButton({ block }: { block: TextBlock }) {
         : state === "err"
           ? "失败·重试"
           : "式";
-  const disabled = isLoading || state === "busy" || state === "translating" || !filePath || segs.length === 0;
-  const title = segs.length === 0
+  const disabled = !!issue || state === "busy" || state === "translating" || segs.length === 0;
+  const title = issue || (segs.length === 0
     ? "该块未匹配到坐标，无法裁剪识别"
     : state === "err" && errMsg
       ? `上次失败：${errMsg}（点按重试；若提示 404 请重启后端进程）`
-      : "识别此块公式为 LaTeX（含正文时自动重译）";
+      : "识别此块公式为 LaTeX（含正文时自动重译）");
 
   return (
     <span className="inline-flex max-w-full items-center gap-1.5 align-middle">

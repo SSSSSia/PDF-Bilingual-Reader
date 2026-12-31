@@ -24,8 +24,11 @@ export interface SessionSnapshot {
 }
 
 export interface SessionJob {
+  /** 后端任务编号，文献内补跑重排时与标签的 doc_id 不同。 */
+  id: string;
   progress: number;
   status: "running" | "done" | "failed";
+  error?: string;
 }
 
 export interface Session {
@@ -36,7 +39,7 @@ export interface Session {
   createdAt: number;
   lastActiveAt: number;
   snapshot: SessionSnapshot;
-  /** kind === "job" 时存在 */
+  /** 已打开文献也可在原标签上跟踪后台重排。 */
   job?: SessionJob;
   /** 阅读器标记：babeldoc = 上传即对照文档（无重排版内容）——
    * 阅读页据此收敛为单一对照形态（工具栏无模式切换、无 Markdown 导出） */
@@ -60,8 +63,8 @@ interface SessionsState {
   remove: (key: string) => void;
   /** 更新会话快照（翻译轮询/块级操作间接经 pdfStore，本方法供管理器用） */
   updateSnapshot: (key: string, patch: Partial<SessionSnapshot>) => void;
-  /** 更新翻译任务进度/状态 */
-  updateJob: (key: string, job: SessionJob) => void;
+  /** 任务完成时与最终内容一次写入，确保快照与任务状态一致。 */
+  updateJob: (key: string, job: SessionJob, patch?: Partial<SessionSnapshot>) => void;
   /** 会话转正：翻译完成后再 key 化（job_id → doc_id），与文献库对齐 */
   rekey: (oldKey: string, newKey: string, title?: string) => void;
   getByKey: (key: string) => Session | undefined;
@@ -132,8 +135,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     pdf.setCurrentPage(snap.currentPage);
     pdf.setResult(snap.result);
     pdf.setError(snap.error);
-    // 翻译中会话恢复轮询进度；doc 会话无翻译态
-    pdf.setLoading(target.job?.status === "running");
+    // 已打开的文献补跑重排时仍可阅读原文，进度由标签和引导卡显示。
+    pdf.setLoading(target.kind === "job" && target.job?.status === "running");
     pdf.setProgress(target.job?.progress ?? 0);
     pdf.setSessionKey(key);
     set((state) => ({
@@ -186,10 +189,12 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
       ),
     })),
 
-  updateJob: (key, job) =>
+  updateJob: (key, job, patch) =>
     set((state) => ({
       sessions: state.sessions.map((s) =>
-        s.key === key ? { ...s, kind: "job", job } : s,
+        s.key === key
+          ? { ...s, job, snapshot: patch ? { ...s.snapshot, ...patch } : s.snapshot }
+          : s,
       ),
     })),
 
@@ -199,6 +204,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
       // 同 key 旧会话（如 babeldoc 上传会话）被任务会话接替时，
       // reader 标记随迁——重排版补跑完成后文档仍是「对照」来源
       const carried = state.sessions.find((s) => s.key === newKey);
+      if (!state.sessions.some(s => s.key === oldKey)) return state;
       const sessions = state.sessions
         .filter((s) => s.key !== newKey) // 已有同 doc 会话则以文献库为准合并
         .map((s) =>
@@ -206,12 +212,18 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
             ? {
                 ...s,
                 key: newKey,
+                kind: "doc" as const,
                 title: title ?? s.title,
                 reader: s.reader ?? carried?.reader,
               }
             : s,
         );
       if (pdf.sessionKey === oldKey) pdf.setSessionKey(newKey);
+      // 后台队列重译了正在阅读的文献时，同步内容和版本，避免切回时覆盖新快照。
+      else if (pdf.sessionKey === newKey) {
+        const next = sessions.find(s => s.key === newKey)?.snapshot;
+        if (next) usePdfStore.setState({pages: next.pages, result: next.result, error: next.error});
+      }
       return { sessions };
     }),
 

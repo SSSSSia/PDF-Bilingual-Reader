@@ -129,6 +129,7 @@ async def main() -> None:
     parser.add_argument("--input", required=True, help="源 PDF 绝对路径")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--base-url", required=True)
+    parser.add_argument("--service-id", required=True)
     parser.add_argument("--api-key", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--qps", type=float, default=2)
@@ -159,6 +160,8 @@ async def main() -> None:
         base_url=args.base_url,
         api_key=args.api_key,
     )
+    # BabelDOC 还会在用户目录维护一份段落数据库，需与最终 PDF 同步隔离。
+    translator.add_cache_impact_parameters("service_id", args.service_id)
 
     # ①：首跑布局模型权重下载失败（断网/上游不可达/校验失败）时
     # 给出可执行的引导文案，而不是把底层异常原样抛给前端用户

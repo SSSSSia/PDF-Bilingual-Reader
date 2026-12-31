@@ -9,6 +9,7 @@ import {
 import { useConfigStore } from "../stores/configStore";
 import { usePdfStore } from "../stores/pdfStore";
 import ExportBar from "./ExportBar";
+import ReaderIcon from "./reader/ReaderIcon";
 
 /**
  * 阅读页共享工具栏：
@@ -21,7 +22,7 @@ import ExportBar from "./ExportBar";
  * 验收决策：原版PDF·左右对照 = BabelDOC 排版对照（DualPdfPage）。
  * - 原页内页签条在 Tauri 下已升格进标题栏；浏览器 dev 由 ReaderTabs 渲染。
  */
-export default function ReaderToolbar() {
+export default function ReaderToolbar({ children }: { children: React.ReactNode }) {
   const { mode, setMode, readerMode, setReaderMode, zoom: zoomRaw, stepZoom, resetZoom, theme, setTheme, toggleTheme } =
     useUiStore();
   const { setTheme: saveTheme } = useConfigStore();
@@ -64,19 +65,20 @@ export default function ReaderToolbar() {
     }`;
 
   return (
-    <div className="flex min-h-12 shrink-0 flex-wrap content-center items-center gap-x-3 gap-y-1 border-b border-slate-200 bg-slate-50 px-4 py-1 dark:border-slate-700 dark:bg-slate-900">
+    <div className="reader-topbar flex shrink-0 flex-wrap content-center items-center border-b border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
       {/* 左：返回文档库（Tauri 下标题栏 logo 承担返回，此处仅浏览器 dev 显示） */}
 
-      <div className="flex min-w-0 flex-1 items-center">
+      <div className="flex min-w-max flex-1 items-center gap-1">
         {"__TAURI_INTERNALS__" in window ? null : (
           <Link
             to="/"
             className="shrink-0 rounded-md px-2 py-1.5 text-sm font-medium text-slate-500 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-            title="返回文档库（翻译结果保留，可直接再进入）"
+            title="返回文档库（翻译结果保留，可直接再进入）" aria-label="← 文档库"
           >
-            ← 文档库
+            ←<span> 文档库</span>
           </Link>
         )}
+        {children}
       </div>
 
       {/* 中：模式分段控件（mockup 方案 A 居中为主角）。
@@ -206,7 +208,7 @@ export default function ReaderToolbar() {
           aria-label={theme === "dark" ? "切换到亮色" : "切换到暗色"}
           className="h-8 w-8 shrink-0 rounded-lg border border-slate-200 bg-white text-sm leading-none text-slate-500 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-200"
         >
-          {theme === "dark" ? "🌞" : "🌙"}
+          <ReaderIcon name={theme === "dark" ? "sun" : "moon"}/>
         </button>
         <ExportBar />
       </div>

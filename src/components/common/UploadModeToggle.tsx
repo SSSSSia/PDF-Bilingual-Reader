@@ -1,3 +1,4 @@
+import type { DragEventHandler } from "react";
 import { useUiStore, type UploadMode } from "../../stores/uiStore";
 
 const OPTIONS: {
@@ -10,32 +11,38 @@ const OPTIONS: {
   {
     value: "typeset",
     title: "重排版",
-    desc: "解析论文结构后重新排版，中文与原文逐段对照",
+    desc: "原文与译文逐段对照，支持紧跟阅读",
     badge: "默认",
-    features: ["重排版·左右对照 / 紧跟", "原版PDF·点击翻译", "Markdown 译文导出"],
+    features: ["批量翻译", "导出 Markdown"],
   },
   {
     value: "babeldoc",
     title: "原版对照",
-    desc: "保留论文原始排版，生成原版+译文的对照 PDF",
+    desc: "保留原排版，生成双语对照 PDF",
     badge: "推荐",
-    features: ["版式还原更稳（公式/复杂版式）", "重排版可稍后在阅读页补跑", "仅支持英→中"],
+    features: ["单篇翻译", "仅支持英译中"],
+  },
+  {
+    value: "local",
+    title: "本地阅读",
+    desc: "保存原文，直接精读或稍后翻译",
+    features: ["支持多选", "无需 API Key"],
   },
 ];
 
 /**
- * 翻译模式选择卡（添加文章页 / 主页空状态）：上传流程的第一步。
+ * 添加方式选择卡（添加文章页 / 主页空状态）。
  * 记住上次选择；主页与添加页上传均按当前选中模式分流。
  * 不提供页头常驻切换——它看起来像文献筛选器，而文献库并不按模式分类。
  */
-export default function UploadModeToggle() {
+export default function UploadModeToggle({onLocalDrop}: {onLocalDrop: DragEventHandler<HTMLButtonElement>}) {
   const uploadMode = useUiStore((s) => s.uploadMode);
   const setUploadMode = (m: UploadMode) => useUiStore.getState().setUploadMode(m);
   return (
     <div
       role="radiogroup"
-      aria-label="翻译模式"
-      className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+      aria-label="添加方式"
+      className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-2.5"
     >
       {OPTIONS.map((o) => {
         const active = uploadMode === o.value;
@@ -44,8 +51,10 @@ export default function UploadModeToggle() {
             key={o.value}
             role="radio"
             aria-checked={active}
+            onDragOver={o.value === "local" ? e => {e.preventDefault(); e.stopPropagation();} : undefined}
+            onDrop={o.value === "local" ? onLocalDrop : undefined}
             onClick={() => setUploadMode(o.value)}
-            className={`rounded-xl border-2 p-4 text-left transition-colors duration-150 ${
+            className={`flex flex-col rounded-xl border-2 p-3 text-left transition-colors duration-150 ${
               active
                 ? "border-blue-500 bg-blue-50/60 dark:border-blue-400 dark:bg-blue-900/20"
                 : "border-slate-200 bg-white hover:border-blue-300 dark:border-slate-700 dark:bg-slate-800 dark:hover:border-blue-500"
@@ -72,7 +81,7 @@ export default function UploadModeToggle() {
             <span className="mt-1.5 block text-xs leading-snug text-slate-600 dark:text-slate-300">
               {o.desc}
             </span>
-            <span className="mt-2 block text-xs leading-relaxed text-slate-400 dark:text-slate-500">
+            <span className="mt-auto block pt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
               {o.features.join(" · ")}
             </span>
           </button>

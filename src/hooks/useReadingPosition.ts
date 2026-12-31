@@ -1,30 +1,59 @@
-import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import { useLayoutEffect, useRef, type RefObject } from "react";
 import {
   loadReadingPos,
+  readingPosKey,
   saveReadingPos,
   type ReadingAnchor,
 } from "../lib/readingPosition";
 
-/** 与测量共用同一留白，恢复后视口顶对齐上次记下的那一行。 */
-const VIEW_PAD = 12;
+// 与工具栏跳页的上边距一致，避免目标页前的空隙被记入上一页。
+const VIEW_PAD = 42;
+
+// PDF 以 1 开始，重排锚点为从 0 开始的 page-block_id。
+// 保留各模式的精确锚点，跨模式仅共享页码，避免把段内比例误用作页内比例。
+function pageOf(anchor: string) {
+  const [page, block] = anchor.split("-", 2);
+  return Number(page) + (block === undefined ? 0 : 1);
+}
+
+function sharedKey(key: string) {
+  const separator = key.indexOf("::");
+  return separator < 0 ? null : "last-page" + key.slice(separator);
+}
+
+export function readingPage(key: string | null): number {
+  if (!key) return 1;
+  const shared = sharedKey(key);
+  const pos = (shared && loadReadingPos(shared)) || loadReadingPos(key);
+  const page = pos && pageOf(pos.anchor);
+  return page && Number.isInteger(page) && page > 0 ? page : 1;
+}
 
 function measure(el: HTMLElement): ReadingAnchor | null {
   const nodes = el.querySelectorAll<HTMLElement>("[data-read-anchor]");
   if (!nodes.length) return null;
   const viewTop = el.getBoundingClientRect().top + VIEW_PAD;
-  let hit: HTMLElement | null = null;
-  for (const n of nodes) {
-    const r = n.getBoundingClientRect();
-    if (r.height < 8) continue;
-    hit = n;
-    if (r.bottom > viewTop + 2) break;
+  // 页、段均按阅读顺序纵向排列。只测对数个矩形，避免滚到底部逐块触发布局。
+  let lo = 0;
+  let hi = nodes.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (nodes[mid].getBoundingClientRect().bottom > viewTop + 2) hi = mid;
+    else lo = mid + 1;
   }
-  if (!hit) return null;
+  const hit = nodes[lo];
   const r = hit.getBoundingClientRect();
   const anchor = hit.dataset.readAnchor;
   if (!anchor || r.height < 8) return null;
   const ratio = Math.min(1, Math.max(0, (viewTop - r.top) / r.height));
   return { anchor, ratio: Math.round(ratio * 1000) / 1000 };
+}
+
+/** 预览优先跟随视口。对照文档的引导页没有滚动容器，回退到上次阅读页。 */
+export function visibleReadingPage(path: string | null) {
+  const root = document.querySelector<HTMLElement>("[data-reader-scroll]");
+  const pos = root && measure(root);
+  return pos ? pageOf(pos.anchor) : readingPage(path ? readingPosKey(path, "last-page") : null);
 }
 
 function place(el: HTMLElement, pos: ReadingAnchor): boolean {
@@ -42,85 +71,81 @@ function place(el: HTMLElement, pos: ReadingAnchor): boolean {
   return true;
 }
 
-/**
- * 滚动容器记住阅读位置。
- * ready 必须在锚点已经有稳定高度之后才为 true——未栅格的 PDF 页高度为 0 时
- * 记下来的比例没有意义，恢复也会落在页顶。
- * 只在换文档或首次就绪时恢复一次，缩放不重放（比例在页内，缩放后仍指向同一处）。
- */
+function restore(el: HTMLElement, key: string) {
+  const saved = loadReadingPos(key);
+  const page = readingPage(key);
+  if (saved && pageOf(saved.anchor) === page && place(el, saved)) return saved;
+  const first = el.querySelector<HTMLElement>(
+    `[data-read-anchor="${page}"], [data-read-anchor^="${page - 1}-"]`,
+  );
+  const anchor = first?.dataset.readAnchor;
+  if (!anchor || page === 1) {
+    el.scrollTop = 0;
+    return null;
+  }
+  const pos = { anchor, ratio: 0 };
+  return place(el, pos) ? pos : null;
+}
+
+/** 在同一次布局 effect 中保存和恢复，保证换页签时旧监听先把旧文档写完。 */
 export function useReadingPosition(
   ref: RefObject<HTMLElement | null>,
   storageKey: string | null,
   ready: boolean,
+  pageBoxes?: readonly unknown[] | null,
+  pageScale?: number,
 ): void {
-  const restoredFor = useRef<string | null>(null);
-  const seenKey = useRef<string | null>(null);
-  const applying = useRef(false);
-  const latest = useRef<ReadingAnchor | null>(null);
-
-  // 绘制前恢复，避免先闪一帧页顶。换文档时先锁住 applying，
-  // 否则 scrollTop=0 会让还没卸掉的滚动监听把「页顶」写进上一篇。
+  const reposition = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!storageKey) return;
-    if (seenKey.current !== storageKey) {
-      applying.current = true;
-      seenKey.current = storageKey;
-      restoredFor.current = null;
-      if (el) el.scrollTop = 0;
-    }
-    if (!el || !ready || restoredFor.current === storageKey) {
-      applying.current = false;
-      return;
-    }
-    const pos = loadReadingPos(storageKey);
-    if (!pos) {
-      restoredFor.current = storageKey;
-      latest.current = null;
-      applying.current = false;
-      return;
-    }
-    applying.current = true;
-    latest.current = pos;
-    const ok = place(el, pos);
-    if (ok) restoredFor.current = storageKey;
-    let raf = 0;
-    raf = requestAnimationFrame(() => {
-      if (ok) place(el, pos);
-      applying.current = false;
-    });
-    return () => {
-      if (raf) cancelAnimationFrame(raf);
-      applying.current = false;
-    };
-  }, [ref, storageKey, ready]);
-
-  useEffect(() => {
-    const el = ref.current;
     if (!el || !storageKey || !ready) return;
-    latest.current = loadReadingPos(storageKey);
+    let latest = restore(el, storageKey);
+    let appliedTop = el.scrollTop;
+    let dirty = false;
     let timer = 0;
     const persist = () => {
-      const pos = latest.current;
-      if (pos) saveReadingPos(storageKey, pos);
+      if (!latest || !dirty) return;
+      saveReadingPos(storageKey, latest);
+      const key = sharedKey(storageKey);
+      const page = pageOf(latest.anchor);
+      if (key && Number.isInteger(page) && page > 0)
+        saveReadingPos(key, { anchor: String(page), ratio: 0 });
+      dirty = false;
     };
     const onScroll = () => {
-      if (applying.current) return;
+      if (el.scrollTop === appliedTop) return;
+      appliedTop = el.scrollTop;
       const pos = measure(el);
-      if (pos) latest.current = pos;
+      if (!pos) return;
+      latest = pos;
+      dirty = true;
       window.clearTimeout(timer);
       timer = window.setTimeout(persist, 150);
     };
     const onHide = () => {
       if (document.visibilityState === "hidden") persist();
     };
+    // 后台修正页高、打开侧栏或缩放 PDF 时，保持视口内的阅读锚点。
+    reposition.current = () => {
+      if (latest && place(el, latest)) appliedTop = el.scrollTop;
+    };
+    // 重排正文的 content-visibility 占位会在首帧后被真实段落高度替换。
+    const frame = latest ? requestAnimationFrame(() => {
+      if (!dirty && el.scrollTop === appliedTop) reposition.current?.();
+    }) : 0;
     el.addEventListener("scroll", onScroll, { passive: true });
     document.addEventListener("visibilitychange", onHide);
     return () => {
+      reposition.current = null;
+      if (frame) cancelAnimationFrame(frame);
       window.clearTimeout(timer);
       persist();
       el.removeEventListener("scroll", onScroll);
       document.removeEventListener("visibilitychange", onHide);
     };
   }, [ref, storageKey, ready]);
+
+  useLayoutEffect(() => {
+    if (pageBoxes) reposition.current?.();
+  }, [pageBoxes, pageScale]);
 }

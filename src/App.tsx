@@ -1,10 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import MainPage from "./components/MainPage";
 import AddArticlePage from "./components/AddArticlePage";
 import ConfigPage from "./components/ConfigPage";
-import BilingualPage from "./components/BilingualPage";
-import InlinePage from "./components/InlinePage";
 import { useConfigStore } from "./stores/configStore";
 import { useUiStore } from "./stores/uiStore";
 import Layout from "./components/common/Layout";
@@ -13,10 +11,16 @@ import LoadingSpinner from "./components/common/LoadingSpinner";
 import ConfirmDialog from "./components/common/ConfirmDialog";
 import { logFrontend, listRunningTranslations, listRunningExports, waitForBackend, isTauri } from "./lib/bridge";
 import { attach, currentTranslationKey } from "./lib/translationManager";
+import { useImportQueue } from "./lib/libraryImport";
+import { QueueResumeDialog } from "./components/LibraryImport";
 import { useBabelDocStore } from "./stores/babeldocStore";
 
+// 首次打开文献时再加载 Markdown、公式和阅读器，文献库与设置页无需等待。
+const BilingualPage = lazy(() => import("./components/BilingualPage"));
+const InlinePage = lazy(() => import("./components/InlinePage"));
+
 function App() {
-  const { isConfigured, configLoaded, config, loadConfig } = useConfigStore();
+  const { configLoaded, config, loadConfig } = useConfigStore();
   const { theme, setTheme } = useUiStore();
 
   // 启动过渡收尾：React 已挂载——移除 index.html 静态
@@ -55,8 +59,6 @@ function App() {
   }, []);
 
   // 启动时从 config.json（后端单一来源）灌入一次配置。
-  // Key 已配置则 isConfigured 立即为真，主流程不再出现任何 Key 提示；
-  // 仅当「已加载且确无 Key」时路由守卫才导向 /config。
   useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
@@ -71,12 +73,8 @@ function App() {
     document.documentElement.classList.toggle("dark", theme === "dark");
   }, [theme]);
 
-  // 阅读页守卫三态：配置未加载完不跳转（避免启动闪跳 /config），加载完且确无 Key 才导向设置
-  const readerGuard = !configLoaded ? (
-    <LoadingSpinner text="加载配置…" />
-  ) : isConfigured ? null : (
-    <Navigate to="/config" replace />
-  );
+  // 已保存的文献可离线阅读。配置加载完成后由各项在线操作检查所需的 Key。
+  const readerGuard = configLoaded ? null : <LoadingSpinner text="加载配置…" />;
 
   // 后端就绪门：打包版 sidecar 是 66MB
   // onefile，首次启动需解压引导 + Defender 扫描新装 exe，可能耗时数十秒——
@@ -100,26 +98,36 @@ function App() {
     };
   }, []);
 
-  // 翻译任务自动重接管：F5 整页重载后前端 job_id 丢失，后端任务
-  // 孤儿化继续跑。配置加载完成后查一次 running 列表，发现未完成任务弹自绘
-  // 确认，确认后 attach 恢复进度与流式渲染；忽略/无任务均不打扰。
+  // 本地等待项不依赖服务是否就绪，读取后保持暂停，只有用户确认才开始处理。
+  useEffect(() => {
+    void useImportQueue.getState().restore();
+  }, []);
+
+  // 服务可用后核对运行列表，优先提示上次队列已提交的任务。接管永远不发起新翻译。
+  const [showQueuePrompt, setShowQueuePrompt] = useState(false);
   const [reattach, setReattach] = useState<{
     jobId: string;
     filePath: string;
     fileName: string;
     progress: number;
   } | null>(null);
-  const reattachChecked = useRef(false);
   useEffect(() => {
-    if (!configLoaded || reattachChecked.current) return;
-    reattachChecked.current = true;
+    if (!backendReady || !configLoaded) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const discover = async (attempt: number): Promise<void> => {
-      if (currentTranslationKey()) return;
+      if (disposed || currentTranslationKey()) return;
       try {
         const [pipeline, exports] = await Promise.all([
           listRunningTranslations(),
           listRunningExports(),
+          useImportQueue.getState().restore(),
         ]);
+        if (disposed || currentTranslationKey()) return;
+        const queue = useImportQueue.getState();
+        if (!pipeline.length && !exports.length && queue.restored && queue.pending.length) {
+          setShowQueuePrompt(true);
+        }
         // BabelDOC 运行中：静默重接管（无需既定决策，进度卡在其模式内呈现；
         // 用户点忽略也不丢——任务照跑，产物完成自动落缓存）
         const ex = exports[0];
@@ -135,8 +143,10 @@ function App() {
         }
         // 翻译运行中：弹确认（接管会改变当前阅读视图，需用户点头）
         if (pipeline.length > 0 && !currentTranslationKey()) {
-          const j = pipeline[0];
-          const fileName = (j.file_path.split(/[\\/]/).pop() ?? "文档").replace(
+          const { submitted } = useImportQueue.getState();
+          const match = pipeline.find((job) => job.job_id === submitted?.jobId);
+          const j = match ?? pipeline[0];
+          const fileName = ((match && submitted?.name) || j.file_path.split(/[\\/]/).pop() || "文档").replace(
             /\.pdf$/i,
             "",
           );
@@ -148,14 +158,13 @@ function App() {
           });
         }
       } catch {
-        // 后端未就绪（浏览器模式手动启动等）：最多再等两轮
-        if (attempt < 2) {
-          setTimeout(() => void discover(attempt + 1), 5000);
-        }
+        // 服务启动慢或暂时离线，退避恢复探测，不依赖重新加载页面。
+        if (!disposed) timer = setTimeout(() => void discover(attempt + 1), Math.min(30_000, 2500 * 2 ** attempt));
       }
     };
     void discover(0);
-  }, [configLoaded]);
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [configLoaded, backendReady]);
 
   // 就绪门：所有 hook 已声明完毕，此处早退安全（hook 数量跨渲染一致）
   if (!backendReady) {
@@ -174,15 +183,16 @@ function App() {
           <Route path="/config" element={<ConfigPage />} />
           <Route
             path="/reader/bilingual"
-            element={readerGuard ?? <BilingualPage />}
+            element={readerGuard ?? <Suspense fallback={<LoadingSpinner text="正在打开文献…" />}><BilingualPage /></Suspense>}
           />
           <Route
             path="/reader/inline"
-            element={readerGuard ?? <InlinePage />}
+            element={readerGuard ?? <Suspense fallback={<LoadingSpinner text="正在打开文献…" />}><InlinePage /></Suspense>}
           />
           <Route path="*" element={<Navigate to="/" />} />
         </Routes>
       </Layout>
+      <QueueResumeDialog open={showQueuePrompt && !reattach} close={() => setShowQueuePrompt(false)} />
       <ConfirmDialog
         open={reattach !== null}
         title="检测到未完成的翻译"
@@ -191,13 +201,12 @@ function App() {
             ? `「${reattach.fileName}」仍在后台翻译中（当前 ${reattach.progress}%）。继续后将恢复进度与实时译文，已翻译内容不会重复计费。`
             : ""
         }
-        confirmText="继续翻译"
+        confirmText="接管进度"
         cancelText="忽略"
         onConfirm={() => {
           if (!reattach) return;
-          const r = attach(reattach.jobId, reattach.filePath);
-          if (r.ok) setReattach(null);
-          // 接管失败（理论上仅并发接管冲突）保留弹窗可再次确认
+          attach(reattach.jobId, reattach.filePath, reattach.fileName);
+          setReattach(null);
         }}
         onCancel={() => setReattach(null)}
       />

@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useCallback, memo, useRef, useState, type CSSProperties } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { TextLayer } from "pdfjs-dist";
+import { TextLayer, type PDFDocumentProxy } from "pdfjs-dist";
 import { usePdfStore } from "../stores/pdfStore";
 import { useBabelDocStore } from "../stores/babeldocStore";
+import { useConfigStore } from "../stores/configStore";
 import { logFrontend } from "../lib/bridge";
 import { useUiStore, effectiveZoom } from "../stores/uiStore";
-import { useZoomWheel } from "../hooks/useZoomWheel";
+import { usePdfPageBoxes } from "../hooks/usePdfPageBoxes";
+import { usePageVisibility, type ReportSize } from "../hooks/useLazyPage";
 import { usePdfDocument } from "../hooks/usePdfDocument";
 import { useReadingPosition } from "../hooks/useReadingPosition";
 import { readingPosKey } from "../lib/readingPosition";
@@ -35,6 +37,7 @@ export default function DualPdfPage() {
     progress: mainProgress,
   } = usePdfStore();
   const bdoc = useBabelDocStore();
+  const configured = useConfigStore(s => !!s.config?.translate.api_key.trim());
   const navigate = useNavigate();
 
   // 本页归属文档的路径：活跃会话的文件路径；F5 重接管时会话为空 → 回落
@@ -68,7 +71,7 @@ export default function DualPdfPage() {
   // 用户误以为"没保存"。探测以本页文档为准（缓存命中会把任务状态切到本篇）。
   const [probing, setProbing] = useState(false);
   useEffect(() => {
-    if (phase !== "idle" || !docPath || isLoading) return;
+    if (phase !== "idle" || !docPath || isLoading || bdoc.phase === "running") return;
     let cancelled = false;
     setProbing(true);
     void (async () => {
@@ -83,7 +86,7 @@ export default function DualPdfPage() {
     return () => {
       cancelled = true;
     };
-  }, [phase, docPath, isLoading]);
+  }, [phase, docPath, isLoading, bdoc.phase === "running"]);
 
   if (!docPath) {
     return (
@@ -110,6 +113,7 @@ export default function DualPdfPage() {
           <div className="flex gap-2">
             <button
               className="btn-secondary"
+              disabled={!configured}
               onClick={() => {
                 bdoc.clearError();
                 void bdoc.start(docPath);
@@ -194,7 +198,7 @@ export default function DualPdfPage() {
     );
   }
 
-  if (!dualPath && phase === "idle" && probing) {
+  if (!dualPath && phase === "idle" && probing && bdoc.phase !== "running") {
     // 缓存探测中（命中会直接进入渲染分支）
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center">
@@ -247,19 +251,21 @@ export default function DualPdfPage() {
           ) : (
             <>
               <p className="mb-1 text-sm font-medium text-slate-900 dark:text-slate-100">
-                生成排版对照？
+                {mine && bdoc.alternatePath ? "找到其他配置生成的对照 PDF" : "这篇文献尚未生成排版对照"}
               </p>
+              {mine && bdoc.alternatePath && <button className="btn-secondary my-3"
+                onClick={() => bdoc.openAlternate(docPath)}>直接阅读已有对照（免费）</button>}
               <p className="mb-4 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                将启动 BabelDOC 独立管线，对整篇 PDF 重新解析并翻译：首跑约数分钟、
-                消耗模型额度（无法复用现有翻译缓存）；同文档生成过一次后秒开。
+                {configured ? "使用当前翻译服务生成新对照需要重新解析和翻译整篇 PDF，可能消耗额度。"
+                  : "已有对照可以离线阅读。生成新对照前，请在设置中配置翻译服务。"}
               </p>
               <div className="flex justify-center">
-                <button
+                {configured ? <button
                   className="btn-primary"
                   onClick={() => void bdoc.start(docPath)}
                 >
                   开始生成
-                </button>
+                </button> : <Link to="/config" className="btn-primary">前往设置</Link>}
               </div>
             </>
           )}
@@ -268,7 +274,7 @@ export default function DualPdfPage() {
     );
   }
 
-  return <DualPdfViewer dualPath={dualPath} />;
+  return <DualPdfViewer dualPath={dualPath} docPath={docPath} />;
 }
 
 type SelRect = {
@@ -379,46 +385,30 @@ function paintSelectionBars(root: HTMLElement): void {
 /** dual PDF 连续渲染：fit-width × zoom，懒渲染（IntersectionObserver 预载 600px）。
  * 缩放两相：liveZoom 驱动页面列宽与位图 transform 拉伸（实时跟手），
  * renderScale（定稿值）驱动 canvas 重栅格——停顿后视口附近页变清晰 */
-function DualPdfViewer({ dualPath }: { dualPath: string }) {
+type TextPage = {
+  layer: Element;
+  L: Element[];
+  R: Element[];
+  first: Element;
+  last: Element;
+};
+
+function DualPdfViewer({ dualPath, docPath }: { dualPath: string; docPath: string }) {
   const zoomRaw = useUiStore((s) => s.zoom);
   const readerMode = useUiStore((s) => s.readerMode);
   const liveZoom = effectiveZoom(zoomRaw, readerMode);
   // renderZoom 为 null（本会话尚未缩放过/重置后）→ 定稿值就是当前实时值
   const renderScale = useUiStore((s) => s.renderZoom) ?? liveZoom;
-  const zoomRef = useZoomWheel<HTMLDivElement>();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [wrapW, setWrapW] = useState(0);
   const { pdf, error } = usePdfDocument(dualPath);
-  const docId = usePdfStore((s) => s.filePath || s.sessionKey);
-  // 页高（scale=1 的 pt）先于栅格备好：未渲染页高度为 0 时，滚到后面的页
-  // 没有占位，离开再回来只能停在页顶。
-  const [boxed, setBoxed] = useState<{ pdf: unknown; hs: number[] } | null>(
-    null,
-  );
-  useEffect(() => {
-    if (!pdf) return;
-    let cancel = false;
-    const n = pdf.numPages as number;
-    (async () => {
-      const hs: number[] = [];
-      for (let i = 1; i <= n; i++) {
-        const page = await pdf.getPage(i);
-        hs.push(page.getViewport({ scale: 1 }).height as number);
-      }
-      if (!cancel) setBoxed({ pdf, hs });
-    })();
-    return () => {
-      cancel = true;
-    };
-  }, [pdf]);
-  const pageH = boxed && boxed.pdf === pdf ? boxed.hs : null;
-  const pageCount = pdf?.numPages ?? 0;
-  const layoutReady = !!pageH && pageCount > 0 && pageH.length === pageCount;
-  useReadingPosition(
-    wrapRef,
-    docId ? readingPosKey(docId, "original_bilingual") : null,
-    layoutReady,
-  );
+  const storageKey = readingPosKey(docPath, "original_bilingual");
+  const { boxes, report } = usePdfPageBoxes(pdf, storageKey);
+  useReadingPosition(wrapRef, storageKey, !!boxes, boxes, liveZoom);
+  const textIndex = useRef<TextPage[] | null>(null);
+  const invalidateIndex = useCallback(() => {
+    textIndex.current = null;
+  }, []);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -447,8 +437,7 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
   //   「本栏剩余 + 对栏从头到落点」（WPS 语义，用户确认保留）。
   // 复制仍是原生 selection；可见高亮改由 paintSelectionBars 按行合并
   // （::selection 透明，避免每个 span 一条碎蓝）。双击选词（中文整段英文
-  // 按词）、单击收起、Escape 清除。页索引按手势重建（缩放重渲会整页替换
-  // span，连接性校验失效即重建）。
+  // 按词）、单击收起、Escape 清除。文字层渲染或卸载时才使索引失效。
   useEffect(() => {
     const root = wrapRef.current;
     if (!root) return;
@@ -461,17 +450,9 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
     let anchor: { node: Text; offset: number } | null = null;
     let focus: { node: Text; offset: number } | null = null;
 
-    type Pg = {
-      layer: Element;
-      L: Element[];
-      R: Element[];
-      first: Element;
-      last: Element;
-    };
-    let pagesCache: Pg[] | null = null;
     const buildIndex = () => {
-      const list: Pg[] = [];
-      for (const layer of root.querySelectorAll(".textLayer")) {
+      const list: TextPage[] = [];
+      for (const layer of root.querySelectorAll(".textLayer[data-ready]")) {
         const spans = [...layer.querySelectorAll<Element>("span")].filter(
           (s) =>
             (s.textContent ?? "").length > 0 &&
@@ -498,17 +479,10 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
         }
         list.push({ layer, L, R, first: spans[0], last: spans[spans.length - 1] });
       }
-      pagesCache = list;
+      textIndex.current = list;
       return list;
     };
-    const pages = () => {
-      if (pagesCache) {
-        if (pagesCache.some((p) => !p.first.isConnected)) pagesCache = null;
-        else if (pagesCache.length !== root.querySelectorAll(".textLayer").length)
-          pagesCache = null;
-      }
-      return pagesCache ?? buildIndex();
-    };
+    const pages = () => textIndex.current ?? buildIndex();
     const dist = (r: DOMRect, x: number, y: number) =>
       Math.hypot(
         Math.max(r.left - x, 0, x - r.right),
@@ -526,12 +500,6 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
       }
       return { best, bestD };
     };
-    const nearestSpan = (x: number, y: number) =>
-      nearestIn(
-        pages().flatMap((p) => [...p.L, ...p.R]),
-        x,
-        y,
-      );
     // 指针 → 文字位置：定页定侧后本侧池内最近 span + 字符 offset（二分：最大
     // 的 i 使 [0,i) 右缘 <= x）。终点落在尾部空格区时收紧到末个非空格字符；
     // 竖排/空文本退化为 span 边界。
@@ -542,7 +510,7 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
     ): { node: Text; offset: number } | null => {
       const list = pages();
       if (!list.length) return null;
-      let pg: Pg | null = null;
+      let pg: TextPage | null = null;
       for (const p of list) {
         const r = p.layer.getBoundingClientRect();
         if (y >= r.top - 24 && y <= r.bottom + 24) {
@@ -567,7 +535,8 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
       const side = x < midX ? "L" : "R";
       let pool = side === "L" ? pg.L : pg.R;
       if (!pool.length) pool = [...pg.L, ...pg.R];
-      let { best } = nearestIn(pool, x, y);
+      let { best, bestD } = nearestIn(pool, x, y);
+      if (mode === "anchor" && bestD > 80) return null;
       if (mode === "focus" && best) {
         // 终点越出本侧文字范围 → 阅读流延续（对栏同高度有文字）或封顶本页
         const rs = pool.map((s) => s.getBoundingClientRect());
@@ -631,47 +600,51 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
       const [s, e] = before(anchor, focus) ? [anchor, focus] : [focus, anchor];
       sel.setBaseAndExtent(s.node, s.offset, e.node, e.offset);
     };
-    const nearText = (x: number, y: number) => {
-      const n = nearestSpan(x, y);
-      return n.best !== null && n.bestD <= 80;
+    let moveFrame = 0;
+    const updateFocus = () => {
+      moveFrame = 0;
+      if (!dragging) return;
+      focus = posAt(lastX, lastY, "focus");
+      apply();
+    };
+    const scheduleFocus = () => {
+      if (dragging && !moveFrame) moveFrame = requestAnimationFrame(updateFocus);
     };
     const onDown = (e: MouseEvent) => {
       if (e.button !== 0) return;
       downX = lastX = e.clientX;
       downY = lastY = e.clientY;
-      if (!nearText(e.clientX, e.clientY)) return;
-      e.preventDefault(); // 接管：原生拖选不启动（其中间态是闪烁/跑飞根源）
+      if (e.target instanceof Element && e.target.closest("button")) return;
+      const start = posAt(downX, downY, "anchor");
+      if (!start) return;
+      e.preventDefault();
       dragging = true;
       moved = false;
-      pagesCache = null; // 新手势重建页索引（懒渲染页面可能新增）
-      anchor = focus = posAt(e.clientX, e.clientY, "anchor");
+      anchor = focus = start;
     };
     const onMove = (e: PointerEvent) => {
       lastX = e.clientX;
       lastY = e.clientY;
       if (!dragging) return;
       if (Math.hypot(e.clientX - downX, e.clientY - downY) > 3) moved = true;
-      focus = posAt(e.clientX, e.clientY, "focus");
-      apply();
+      scheduleFocus();
     };
     const onUp = () => {
       if (!dragging) return;
+      if (moveFrame) {
+        cancelAnimationFrame(moveFrame);
+        updateFocus();
+      }
       dragging = false;
       if (!moved) {
         window.getSelection()?.removeAllRanges();
         anchor = focus = null;
       }
     };
-    const onScroll = () => {
-      if (!dragging) return;
-      focus = posAt(lastX, lastY, "focus"); // 滚轮下内容移动，用最后指针坐标重算终点
-      apply();
-    };
     const onDbl = (e: MouseEvent) => {
-      if (!nearText(e.clientX, e.clientY)) return;
-      e.preventDefault();
       const p = posAt(e.clientX, e.clientY, "anchor");
       if (!p) return;
+      e.preventDefault();
       const s = p.node.data;
       const ws = (c: string) => /\s/.test(c);
       let a = p.offset;
@@ -696,29 +669,32 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
     root.addEventListener("mousedown", onDown);
     root.addEventListener("dblclick", onDbl);
     document.addEventListener("pointermove", onMove, { passive: true });
-    document.addEventListener("mouseup", onUp);
+    // 确保批注工具读取选区前，最后一帧的指针落点已提交。
+    document.addEventListener("mouseup", onUp, true);
     document.addEventListener("keydown", onKey);
     document.addEventListener("selectionchange", schedulePaint);
-    root.addEventListener("scroll", onScroll, { passive: true });
+    root.addEventListener("scroll", scheduleFocus, { passive: true });
     const ro = new ResizeObserver(schedulePaint);
     ro.observe(root);
     return () => {
       if (raf) cancelAnimationFrame(raf);
+      if (moveFrame) cancelAnimationFrame(moveFrame);
       ro.disconnect();
       root.removeEventListener("mousedown", onDown);
       root.removeEventListener("dblclick", onDbl);
       document.removeEventListener("pointermove", onMove);
-      document.removeEventListener("mouseup", onUp);
+      document.removeEventListener("mouseup", onUp, true);
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("selectionchange", schedulePaint);
-      root.removeEventListener("scroll", onScroll);
+      root.removeEventListener("scroll", scheduleFocus);
     };
   }, []);
 
   return (
-    <div ref={zoomRef} className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col">
       <div
         ref={wrapRef}
+        data-reader-scroll=""
         className="min-h-0 flex-1 overflow-auto bg-slate-200 dark:bg-slate-950"
       >
         {error && (
@@ -729,23 +705,25 @@ function DualPdfViewer({ dualPath }: { dualPath: string }) {
             排版对照渲染失败：{error}
           </div>
         )}
-        {!pdf && !error && (
+        {(!pdf || !boxes) && !error && (
           <div className="py-20 text-center text-sm text-slate-500 dark:text-slate-400">
             正在加载双语 PDF…
           </div>
         )}
-        {pdf && pageH && pageH.length === pageCount && (
+        {pdf && boxes && (
           <div
             className="mx-auto px-4 pb-16 pt-3"
             style={{
               width: wrapW > 0 ? (wrapW - 48) * liveZoom + 32 : undefined,
             }}
           >
-            {pageH.map((h, i) => (
+            {boxes.map(({ height: h }, i) => (
               <LazyPageCanvas
                 key={i}
                 pdf={pdf}
                 pageNo={i + 1}
+                report={report}
+                invalidateIndex={invalidateIndex}
                 scale={renderScale}
                 liveZoom={liveZoom}
                 reserveH={Math.floor(h * renderScale) * (liveZoom / renderScale)}
@@ -850,14 +828,18 @@ function markGhostSpans(
  *  文本层与 canvas 像素对齐（透明文字），使排版对照可以拖选/复制——
  *  BabelDOC 产物是排版 PDF，canvas 栅格图本身无文字可选 */
 
-function LazyPageCanvas({
+const LazyPageCanvas = memo(function LazyPageCanvas({
   pdf,
   pageNo,
   scale,
   liveZoom,
   reserveH,
+  report,
+  invalidateIndex,
 }: {
-  pdf: any;
+  pdf: PDFDocumentProxy;
+  report: ReportSize;
+  invalidateIndex: () => void;
   pageNo: number;
   /** 定稿渲染值（uiStore.renderZoom 相），手势期间不变 */
   scale: number;
@@ -866,10 +848,11 @@ function LazyPageCanvas({
   /** 栅格完成前的布局高度（与 rendered.h × factor 同一公式），滚动几何不随懒渲染跳动 */
   reserveH: number;
 }) {
-  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const { holderRef: wrapRef, near: visible } = usePageVisibility(true);
+  const [failed, setFailed] = useState(false);
+  const [attempt, retry] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textRef = useRef<HTMLDivElement | null>(null);
-  const [visible, setVisible] = useState(false);
   // 最近一次渲染落位时的 CSS 尺寸与所用 scale：手势拉伸 factor 的基准。
   // 与 canvas CSS 同步设置（渲染启动时），保证 transform 基准恒与位图一致
   const [rendered, setRendered] = useState<{
@@ -878,21 +861,11 @@ function LazyPageCanvas({
     scale: number;
   } | null>(null);
 
-  // 可见性双向跟踪：滚远即停绘（effect 跳过，保留旧位图继续参与布局），
-  // 回近才以当前定稿值重绘——单向闩锁时代每次缩放全量重绘已浏览页
   useEffect(() => {
-    const el = wrapRef.current;
-    if (!el) return;
-    const io = new IntersectionObserver(
-      (entries) => entries.forEach((e) => setVisible(e.isIntersecting)),
-      { rootMargin: "600px 0px" }
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, []);
-
-  useEffect(() => {
-    if (!visible || !pdf) return;
+    const canvas = canvasRef.current;
+    const container = textRef.current;
+    if (!visible || !canvas || !container) return;
+    setFailed(false);
     let cancelled = false;
     let renderTask: { promise: Promise<unknown>; cancel: () => void } | null =
       null;
@@ -900,10 +873,10 @@ function LazyPageCanvas({
     (async () => {
       try {
         const page = await pdf.getPage(pageNo);
+        if (cancelled) return;
+        report(pageNo, page.getViewport({ scale: 1 }));
         const dpr = window.devicePixelRatio || 1;
         const vp = page.getViewport({ scale: scale * dpr });
-        const canvas = canvasRef.current;
-        if (!canvas || cancelled) return;
         canvas.width = Math.floor(vp.width);
         canvas.height = Math.floor(vp.height);
         const cssW = Math.floor(vp.width / dpr);
@@ -917,13 +890,10 @@ function LazyPageCanvas({
             ? r
             : { w: cssW, h: cssH, scale }
         );
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        const rt = page.render({ canvasContext: ctx, viewport: vp });
+        const rt = page.render({ canvas, viewport: vp });
         renderTask = rt;
         await rt.promise;
-        const container = textRef.current;
-        if (!container || cancelled) return;
+        if (cancelled) return;
         // 容器宽高由 TextLayer.render 自理（基于 --total-scale-factor，
         // 见 JSX 贴合层注释），这里只清旧 span
         container.replaceChildren();
@@ -934,6 +904,7 @@ function LazyPageCanvas({
             viewport: page.getViewport({ scale }),
           });
           await textLayer.render();
+          if (cancelled) return;
           // 修剪 span 尾部空格：两端对齐行的提取文本在行尾带一串填充空格
           // （有时是整段纯空格 span）——透明文字层里不可见，但被 ::selection
           // 涂蓝时显形为"每行高亮右端超出固定一截"。剪掉后空盒塌缩、对齐/
@@ -947,25 +918,33 @@ function LazyPageCanvas({
             }
           }
           // 幽灵剔除：BabelDOC 产物含不可见旧版文字/水印，涂蓝显形为重影
-          const cv = canvasRef.current;
-          if (cv && !cancelled) markGhostSpans(container, cv, dpr);
+          markGhostSpans(container, canvas, dpr);
+          container.dataset.ready = "";
+          invalidateIndex();
         } catch (e) {
+          if (cancelled) return;
           // 文本层失败不能静默：图片照常显示但无法选字，用户无从反馈、
           // 我们无从诊断——真实错误落 frontend.log（dev/安装包均持久化）
           const msg = e instanceof Error ? e.message : String(e);
           console.error(`TextLayer render failed (p${pageNo})`, e);
           logFrontend("error", `TextLayer 渲染失败 p${pageNo}: ${msg}`);
         }
-      } catch {
-        /* canvas 渲染中断（快速缩放/卸载）忽略 */
+      } catch (e) {
+        if (cancelled) return;
+        setFailed(true);
+        console.error(`对照渲染 p${pageNo} 失败:`, e);
       }
     })();
     return () => {
       cancelled = true;
-      renderTask?.cancel?.();
+      renderTask?.cancel();
       textLayer?.cancel();
+      canvas.width = canvas.height = 0;
+      delete container.dataset.ready;
+      container.replaceChildren();
+      invalidateIndex();
     };
-  }, [visible, pdf, pageNo, scale]);
+  }, [visible, pdf, pageNo, scale, report, invalidateIndex, attempt]);
 
   // 手势拉伸：位图与文字层整体 transform 缩放（origin 顶心，页面列已按
   // liveZoom 定宽，视觉居中不变）；wrapper 显式高度占住缩放后的布局空间，
@@ -979,37 +958,44 @@ function LazyPageCanvas({
       className="mb-4 flex justify-center"
       style={{ height: reserveH }}
     >
-      {/* 贴合层：宽度由 canvas 撑起；pdfjs v6 TextLayer.render 会整体
-          重写 textLayer 的 inline style，其宽高公式依赖 --total-scale-factor
-          等变量——变量必须挂在 textLayer 之外（本层），经继承生效，
-          挂在 textLayer 自身会被 render() 抹掉（实测文字层整体塌缩错位、
-          有 span 但全部偏出画布，拖选无命中） */}
-      <div
-        data-sel-host=""
-        className="relative inline-block"
-        style={
-          {
-            "--total-scale-factor": String(scale),
-            "--scale-round-x": "1px",
-            "--scale-round-y": "1px",
-            transform: factor !== 1 ? `scale(${factor})` : undefined,
-            transformOrigin: "top center",
-          } as CSSProperties
-        }
-      >
-        <canvas
-          ref={canvasRef}
-          className="bg-white shadow-sm"
-          style={{ display: rendered || visible ? undefined : "none" }}
-        />
-        <div className="selBars" aria-hidden="true" />
+      {visible && (
+        /* 贴合层：宽度由 canvas 撑起；pdfjs v6 TextLayer.render 会整体
+            重写 textLayer 的 inline style，其宽高公式依赖 --total-scale-factor
+            等变量——变量必须挂在 textLayer 之外（本层），经继承生效，
+            挂在 textLayer 自身会被 render() 抹掉（实测文字层整体塌缩错位、
+            有 span 但全部偏出画布，拖选无命中） */
         <div
-          ref={textRef}
-          className="textLayer absolute inset-0"
-          style={{ display: rendered || visible ? undefined : "none" }}
-          aria-hidden="true"
-        />
-      </div>
+          data-sel-host=""
+          className="relative inline-block"
+          style={
+            {
+              "--total-scale-factor": String(scale),
+              "--scale-round-x": "1px",
+              "--scale-round-y": "1px",
+              transform: factor !== 1 ? `scale(${factor})` : undefined,
+              transformOrigin: "top center",
+            } as CSSProperties
+          }
+        >
+          <canvas
+            ref={canvasRef}
+            className="bg-white shadow-sm"
+          />
+          <div className="selBars" aria-hidden="true" />
+          <div data-reader-ink="pair" aria-hidden="true"/>
+          <div
+            ref={textRef}
+            className="textLayer absolute inset-0"
+            aria-hidden="true"
+          />
+          {failed && (
+            <div role="alert" className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-white text-sm text-slate-700">
+              第 {pageNo} 页加载失败
+              <button type="button" className="btn-secondary" onClick={() => retry((n) => n + 1)}>重试本页</button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
-}
+});

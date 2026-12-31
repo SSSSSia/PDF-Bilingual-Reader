@@ -14,24 +14,34 @@ import {
 } from "../lib/translationManager";
 import ConfirmDialog from "./common/ConfirmDialog";
 import UploadModeToggle from "./common/UploadModeToggle";
-import { startBabeldocUpload, openBabeldocDoc } from "../lib/babeldocUpload";
+import { openBabeldocDoc, startBabeldocUpload } from "../lib/babeldocUpload";
+import { requestReaderJump } from "../lib/readerNavigation";
+import { useImportQueue } from "../lib/libraryImport";
+import { useLibraryImport, ImportQueuePanel } from "./LibraryImport";
+import LibraryResults from "./LibraryResults";
+import { ReflowDialog } from "./reader/ReflowPreview";
+import ReaderIcon from "./reader/ReaderIcon";
 import { useBabelDocStore } from "../stores/babeldocStore";
 import {
-  openFileDialog,
-  uploadFile,
-  isTauri,
+  type LibraryHit,
   openDoc,
   listRunningTranslations,
   renameDoc,
   cancelPipeline,
 } from "../lib/bridge";
 import { useDocThumbnails } from "../hooks/useDocThumbnails";
-import type { DocMeta } from "../types";
+import type { DocMeta, PipelineResult } from "../types";
 import LoadingSpinner from "./common/LoadingSpinner";
 
 /** 文献库每页条数。0 = 全部放在一页。偏好走 localStorage，不进 config.json。 */
 const LIBRARY_PAGE_SIZE_KEY = "pdf-reader.libraryPageSize";
 const LIBRARY_PAGE_SIZES = [12, 24, 48] as const;
+
+function retryLabel(doc: DocMeta | null) {
+  if (doc?.status === "local") return "开始翻译";
+  if (doc?.status === "interrupted") return doc.reader === "babeldoc" ? "重新生成对照" : "继续翻译";
+  return doc?.status === "failed" ? "重试翻译" : "重新翻译";
+}
 
 function loadLibraryPageSize(): number {
   try {
@@ -84,11 +94,12 @@ export default function MainPage() {
   const sessions = useSessionsStore((s) => s.sessions);
   // 进行中的翻译任务：与"当前活跃阅读会话"解耦
   const runningJob = sessions.find((s) => s.job?.status === "running");
+  const canResume = runningJob?.kind === "doc" || (runningJob?.job?.progress ?? 0) >= EXTRACT_DONE;
   const navigate = useNavigate();
-  const [isDragging, setIsDragging] = useState(false);
   // 跳转时机由「全部翻译完成」提前到「pages 就绪（OCR 完成）」。
   // 用 ref 保证同一文件只跳一次；处理新文件时重置。
-  const navigatedRef = useRef(false);
+  // 读者从正在补跑重排的文献返回文献库，任务完成时留在文献库。
+  const navigatedRef = useRef(runningJob?.kind === "doc");
   const [openingId, setOpeningId] = useState<string | null>(null);
   // 删除文献的二次确认目标（null = 弹窗关闭）
   const [deletingDoc, setDeletingDoc] = useState<DocMeta | null>(null);
@@ -110,20 +121,21 @@ export default function MainPage() {
   // → 确认后重新提取并复用译文缓存
   const [reextract, setReextract] = useState<{ doc: DocMeta } | null>(null);
   const [query, setQuery] = useState("");
+  const [fullText, setFullText] = useState("");
   const [pageSize, setPageSize] = useState(loadLibraryPageSize);
   const [page, setPage] = useState(1);
   const gridRef = useRef<HTMLUListElement>(null);
   // 「移动到文件夹」菜单当前展开的文档（null = 关闭）
   const [menuDoc, setMenuDoc] = useState<DocMeta | null>(null);
+  const [studyDoc, setStudyDoc] = useState<DocMeta | null>(null);
   // 行内重命名——卡片标题变输入框
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const renameInputRef = useRef<HTMLInputElement>(null);
-  const thumbs = useDocThumbnails(docs);
 
   useEffect(() => {
-    void fetchAll();
-  }, [fetchAll]);
+    void fetchAll().catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  }, [fetchAll, setError]);
 
   useEffect(() => {
     if (renamingId) renameInputRef.current?.select();
@@ -142,6 +154,11 @@ export default function MainPage() {
     if (!docId || !title) return;
     try {
       await renameDoc(docId, title);
+      useSessionsStore.setState((state) => ({
+        sessions: state.sessions.map((s) =>
+          s.key === docId || s.key.startsWith(`${docId}_`) ? { ...s, title } : s,
+        ),
+      }));
       await fetchAll();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -155,6 +172,11 @@ export default function MainPage() {
   // 仅「本页挂载时 pages 为空 → 变就绪」才触发：用户翻译途中主动回到
   // 文献库（挂载时已就绪）不会被弹回阅读页。
   const pagesWereEmptyRef = useRef(pages.length === 0);
+  const { handleDrop, handleBrowse, handleLocalBrowse, isDragging, setIsDragging, batchDialog, readingLocally } =
+    useLibraryImport(setError, (isBabeldoc) => {
+      navigatedRef.current = isBabeldoc;
+      pagesWereEmptyRef.current = !isBabeldoc;
+    }, folderId);
   // extractReady 含「已 done」分支：缓存全命中的重提取秒级完成，首轮 poll
   // 即 done（isLoading 已置 false、无 running 态会话），只认 running 会错过
   // 跳转窗口（2026-09-16 用户实测重提取不跳转）
@@ -162,6 +184,10 @@ export default function MainPage() {
     (!!runningJob && (runningJob.job?.progress ?? 0) >= EXTRACT_DONE) ||
     !!result;
   useEffect(() => {
+    if (studyDoc || readingLocally) {
+      navigatedRef.current = true;
+      return;
+    }
     if (
       (isLoading || result) &&
       extractReady &&
@@ -172,81 +198,13 @@ export default function MainPage() {
       navigatedRef.current = true;
       navigate(mode === "inline" ? "/reader/inline" : "/reader/bilingual");
     }
-  }, [isLoading, result, extractReady, pages, mode, navigate]);
-
-  const handlePath = async (selected: string, displayName?: string) => {
-    if (!selected.toLowerCase().endsWith(".pdf")) {
-      return;
-    }
-    // 无 Key 前置拦截：configLoaded 三态防启动误报，
-    // 后端 run_pipeline 入口也会 fail-fast，这里省一次无效上传。
-    // 错误文案含"API Key"→ 下方错误卡自动出现"前往设置"引导按钮。
-    const { configLoaded, isConfigured } = useConfigStore.getState();
-    if (configLoaded && !isConfigured) {
-      setError("请先在设置中配置 API Key，再添加文章");
-      return;
-    }
-    // 同一时间仅 1 个翻译任务（后端支持并发，先按当前需求收口）；
-    // 翻译不再占用阅读会话——进行中可自由打开其他文献
-    if (currentTranslationKey()) {
-      setError("已有翻译任务进行中，请等待完成后再添加新任务");
-      return;
-    }
-    // 优先用调用方透传的原始文件名：拖拽/浏览器上传落库后路径是
-    // <sha1>.pdf 副本，从路径拆只能得到哈希串
-    const fileName = displayName || selected.split(/[\\/]/).pop() || selected;
-    // 跟随添加页选定的翻译模式（localStorage 记忆）：BabelDOC 对照
-    // 不走自研管线，入库后直接对照生成（完成就地渲染）
-    if (useUiStore.getState().uploadMode === "babeldoc") {
-      // 生成器与主翻译并发是内存耗尽风险（DualPdfPage 门禁同口径）
-      if (currentTranslationKey()) {
-        setError("已有翻译任务进行中，BabelDOC 对照需等待其完成后再添加");
-        return;
-      }
-      navigatedRef.current = true; // 不走 pages 就绪 effect（该 effect 只服务重排版管线）
-      const err = await startBabeldocUpload(selected, fileName);
-      if (err) {
-        setError(err);
-        return;
-      }
-      navigate("/reader/bilingual");
-      return;
-    }
-    // 不 await 轮询完成：跳转仍由上方 pages 就绪 effect 驱动；
-    // 轮询在 translationManager 后台进行，MainPage 卸载不受影响。
-    navigatedRef.current = false;
-    pagesWereEmptyRef.current = true; // 本页发起的新翻译：pages 就绪后自动跳转
-    const r = await startTranslation(selected, fileName);
-    if (!r.ok) setError(r.reason);
-  };
-
-  const handleBrowse = async () => {
-    const picked = await openFileDialog();
-    if (!picked) return;
-    await handlePath(picked.path, picked.name);
-  };
-
-  // HTML5 拖拽上传（主通道）：drop 的 File 走字节流上传（/api/upload 落库）
-  const handleDrop = async (e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(false);
-    const dropped = e.dataTransfer.files?.[0];
-    if (!dropped) return;
-    // 非 PDF 明确告知（与添加页同文案），静默忽略会让用户以为拖拽没反应
-    if (!dropped.name.toLowerCase().endsWith(".pdf")) {
-      setError("仅支持 PDF 文件");
-      return;
-    }
-    const up = await uploadFile(dropped);
-    if (up) await handlePath(up.path, up.name);
-  };
+  }, [isLoading, result, extractReady, pages, mode, navigate, studyDoc, readingLocally]);
 
   /** 点击进度卡进入翻译会话：若当前活跃会话不是这一篇，
    * 先快照停靠当前会话并换入翻译会话，再导航——不打断正在读的文献。 */
   const handleProgressClick = () => {
-    if (!runningJob) return;
-    // 提取未完成（原文未排版定型）时进入只会看到不完整空页，禁止
-    if ((runningJob.job?.progress ?? 0) < EXTRACT_DONE) return;
+    // 新建任务要等提取完成，已有文献随时可以回到原标签。
+    if (!runningJob || !canResume) return;
     if (usePdfStore.getState().sessionKey !== runningJob.key) {
       useSessionsStore.getState().activate(runningJob.key);
     }
@@ -258,13 +216,24 @@ export default function MainPage() {
    * → 缓存重建秒开 → 注册新会话。翻译进行中不再互斥（轮询已后台化）。 */
   const handleOpenDoc = async (
     doc: DocMeta,
-    opts?: { skipAttachCheck?: boolean },
+    opts?: { skipAttachCheck?: boolean; hit?: LibraryHit },
   ) => {
     if (openingId) return;
+    if (doc.status === "local" && !doc.active_version) {
+      if (doc.file_exists === false) setError("库内原文已丢失，请用本地阅读重新添加同一份 PDF");
+      else setStudyDoc(doc);
+      return;
+    }
     const sessions = useSessionsStore.getState();
+    // 重新接管时可能只有任务标签，不能再为同一文献打开一个空对照标签。
+    if (runningJob?.kind === "job" && runningJob.job?.id.startsWith(`${doc.doc_id}_`)) {
+      if (canResume) handleProgressClick();
+      else setError("正在提取原文，完成后可点击进度卡进入阅读页");
+      return;
+    }
     // BabelDOC 上传模式文档：无自研管线缓存，不走 openDoc 重建；
     // 对照视图打开（缓存命中秒开，任务丢失由生成页确认卡兜底重生成）
-    if (doc.reader === "babeldoc") {
+    if (doc.reader === "babeldoc" && !doc.active_version && !opts?.hit) {
       if (!doc.file_exists) {
         setError("源 PDF 已不在库内，无法打开对照视图");
         return;
@@ -274,15 +243,10 @@ export default function MainPage() {
       navigate("/reader/bilingual");
       return;
     }
-    // 已是该活跃会话（或内存中装的就是这一篇但未登记）→ 直接回阅读页
-    if (usePdfStore.getState().sessionKey === doc.doc_id) {
-      navigatedRef.current = true;
-      navigate(mode === "inline" ? "/reader/inline" : "/reader/bilingual");
-      return;
-    }
-    // 已有页签 → 快照交换激活
-    if (sessions.getByKey(doc.doc_id)) {
-      sessions.activate(doc.doc_id);
+    // 检索命中时读取索引对应的版本，避免落在页签中手动选择的其他版本。
+    const existing = sessions.getByKey(doc.doc_id);
+    if (!opts?.hit && existing && (!doc.active_version || existing.snapshot.pages.length)) {
+      if (usePdfStore.getState().sessionKey !== doc.doc_id) sessions.activate(doc.doc_id);
       navigatedRef.current = true;
       navigate(mode === "inline" ? "/reader/inline" : "/reader/bilingual");
       return;
@@ -293,6 +257,12 @@ export default function MainPage() {
     // 扩展：该文档的翻译仍在后端运行（上传后 F5/关开应用场景）
     // → 提示接管继续，而非按"已完成"打开（此刻缓存只有部分页）
     if (!opts?.skipAttachCheck) {
+      if (runningJob?.snapshot.filePath === doc.file_path) {
+        setOpeningId(null);
+        if (canResume) handleProgressClick();
+        else setError("正在提取原文，完成后可点击进度卡进入阅读页");
+        return;
+      }
       const running = await listRunningTranslations().catch(() => []);
       const hit = running.find(
         (r) =>
@@ -313,7 +283,7 @@ export default function MainPage() {
       }
     }
     try {
-      const r = await openDoc(doc.doc_id);
+      const r = await openDoc(doc.doc_id, opts?.hit ? doc.active_version : undefined);
       // 停靠当前活跃会话（可能是另一篇文献，也可能是翻译中的任务）
       sessions.captureActive();
       const pdf = usePdfStore.getState();
@@ -326,7 +296,10 @@ export default function MainPage() {
       // 源文件缺失：filePath 置 null（原版模式/式按钮自动禁用），对照/紧跟纯缓存可用
       pdf.setFilePath(r.file_exists ? doc.file_path : null);
       pdf.setPages(r.pages);
-      pdf.setResult(null);
+      const opened: PipelineResult | null = r.active_version ? {
+        job_id: doc.doc_id, status: "done", progress: 100, pages: r.pages, active_version: r.active_version,
+      } : null;
+      pdf.setResult(opened);
       pdf.setCurrentPage(0);
       pdf.setError(null);
       pdf.setLoading(false);
@@ -336,22 +309,30 @@ export default function MainPage() {
         key: doc.doc_id,
         title: doc.title,
         kind: "doc",
-        reader: doc.reader,
+        reader: doc.active_version ? undefined : doc.reader,
         snapshot: {
           filePath: r.file_exists ? doc.file_path : null,
           fileName: `${doc.title}.pdf`,
           pages: r.pages,
           currentPage: 0,
-          result: null,
+          result: opened,
           error: null,
         },
       });
+      if (opts?.hit) {
+        useUiStore.getState().setReaderMode("parallel");
+        requestReaderJump(r.file_exists ? doc.file_path : doc.doc_id, opts.hit.page, opts.hit.block_id);
+      }
       navigatedRef.current = true; // 直接导航，避免 pages effect 重复跳转
       navigate(mode === "inline" ? "/reader/inline" : "/reader/bilingual");
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       // 提取缓存失效且源文件路径在：给一键重提取入口，点卡片不再死路
-      if (msg.includes("提取缓存") && doc.file_path) {
+      if ((msg.includes("提取缓存") || msg.includes("未完成任务")) && doc.file_path &&
+          doc.file_exists !== false && ["failed", "interrupted"].includes(doc.status)) {
+        setRetranslateWhich("typeset");
+        setRetranslateDoc(doc);
+      } else if (msg.includes("提取缓存") && doc.file_path) {
         setReextract({ doc });
       } else {
         setError(msg);
@@ -373,7 +354,9 @@ export default function MainPage() {
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return folderDocs;
-    return folderDocs.filter((d) => d.title.toLowerCase().includes(q));
+    return folderDocs.filter((d) =>
+      d.title.toLowerCase().includes(q) || d.doc_title?.toLowerCase().includes(q),
+    );
   }, [folderDocs, query]);
 
   const pageCount =
@@ -382,10 +365,12 @@ export default function MainPage() {
       : Math.ceil(filtered.length / pageSize);
   const safePage = Math.min(page, pageCount);
   const visibleDocs = useMemo(() => {
+    if (fullText) return [];
     if (pageSize === 0) return filtered;
     const start = (safePage - 1) * pageSize;
     return filtered.slice(start, start + pageSize);
-  }, [filtered, pageSize, safePage]);
+  }, [filtered, pageSize, safePage, fullText]);
+  const thumbs = useDocThumbnails(visibleDocs, gridRef, pageSize === 0);
 
   const goPage = (n: number) => {
     setPage(Math.min(pageCount, Math.max(1, n)));
@@ -394,6 +379,7 @@ export default function MainPage() {
 
   useEffect(() => {
     setPage(1);
+    setFullText("");
   }, [folderId]);
 
   useEffect(() => {
@@ -401,35 +387,52 @@ export default function MainPage() {
   }, [page, pageCount]);
 
   const hasDocs = folderDocs.length > 0;
+  const dropLabel = uploadMode === "local" ? "松开即可添加到本机，不发起翻译"
+    : uploadMode === "babeldoc" ? "松开即可生成原版对照" : "松开即可开始重排版翻译";
 
   return (
     <div
       className="relative mx-auto max-w-5xl"
       onDragOver={(e) => {
         e.preventDefault();
+        if (e.target instanceof Element && e.target.closest("dialog,[role=dialog]")) return;
         setIsDragging(true);
       }}
       onDragLeave={() => setIsDragging(false)}
       onDrop={handleDrop}
     >
+      {batchDialog}
+      {studyDoc && <ReflowDialog key={studyDoc.doc_id} docId={studyDoc.doc_id}
+        count={studyDoc.page_count} versionId={studyDoc.active_version} study
+        close={() => setStudyDoc(null)}/>}
       {/* 整页拖入提示层（有文献时拖拽反馈；空状态由大拖拽区自行高亮） */}
 
       {isDragging && hasDocs && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-blue-500 bg-blue-50/80 dark:border-blue-400 dark:bg-blue-900/30">
           <p className="text-sm font-medium text-blue-600 dark:text-blue-300">
-            松开即可开始翻译
+            {dropLabel}
           </p>
         </div>
       )}
 
       {/* 页头：标题 + 添加文章按钮 */}
 
-      <header className="flex items-center justify-between gap-4">
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+      <header className="flex flex-wrap items-center gap-2">
+        <h1 className="mr-auto truncate text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
           {currentFolder ? currentFolder.name : "文献库"}
         </h1>
         <button
-          onClick={() => navigate("/add")}
+          type="button"
+          className="btn-secondary inline-flex items-center gap-1.5"
+          title="选择或拖入 PDF，仅添加到本机，无需 API Key"
+          onClick={handleLocalBrowse}
+          onDragOver={e => { e.preventDefault(); e.stopPropagation(); setIsDragging(false); }}
+          onDrop={e => handleDrop(e, true)}
+        >
+          <ReaderIcon name="study" size={16}/>本地阅读
+        </button>
+        <button
+          onClick={() => navigate("/add", {state:{folderId}})}
           className="btn-primary inline-flex items-center gap-1.5"
         >
           <svg
@@ -446,6 +449,7 @@ export default function MainPage() {
           添加文章
         </button>
       </header>
+      <ImportQueuePanel />
 
       {/* 空状态：整块拖拽上传区作主视觉（入口不丢弃）；文件夹不存在单独提示 */}
 
@@ -456,17 +460,17 @@ export default function MainPage() {
       )}
       {loaded && !folderId && !hasDocs && (
         <div>
-          {/* 翻译模式选择：与添加页同款卡片，主页上传同样按所选模式分流 */}
           <p className="mt-8 text-sm font-medium text-slate-700 dark:text-slate-300">
-            选择翻译模式
+            选择添加方式
           </p>
           <div className="mt-3">
-            <UploadModeToggle />
+            <UploadModeToggle onLocalDrop={e=>handleDrop(e,true)}/>
           </div>
           <div
             role="button"
             tabIndex={0}
-            aria-label="拖入或选择 PDF 文件开始翻译"
+            aria-label="拖入或选择 PDF 文件"
+            aria-describedby="library-import-hint"
             onClick={handleBrowse}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
@@ -501,19 +505,20 @@ export default function MainPage() {
               <path d="M12 11v6M9.5 14.5 12 17l2.5-2.5" />
             </svg>
             <p className="text-base font-medium text-slate-900 dark:text-slate-100">
-              {isDragging ? "松开即可开始翻译" : "将 PDF 拖放到这里"}
+              {isDragging ? dropLabel : "将 PDF 拖放到这里"}
             </p>
-            <p className="text-sm text-slate-500 dark:text-slate-400">
+            <p id="library-import-hint" className="text-sm text-slate-600 dark:text-slate-300">
               或点击选择文件 ·{" "}
-              {uploadMode === "babeldoc"
-                ? "生成完成后自动打开对照视图"
-                : "翻译完成后自动加入文献库"}
+              {uploadMode === "local" ? "单篇直接打开，多篇批量入库，不发起翻译"
+                : uploadMode === "babeldoc"
+                ? "一次添加一篇，生成后打开对照视图"
+                : "支持多选，确认后依次翻译"}
             </p>
           </div>
         </div>
       )}
 
-      {!loaded && (
+      {!loaded && !error && (
         <div className="mt-8">
           <LoadingSpinner text="加载文献库…" />
         </div>
@@ -527,7 +532,7 @@ export default function MainPage() {
             <p className="shrink-0 text-sm text-slate-500 dark:text-slate-400">
               共 {folderDocs.length} 篇文献
             </p>
-            {hasDocs && (
+            {hasDocs && !fullText && (
               <label className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400">
                 每页
                 <select
@@ -551,37 +556,47 @@ export default function MainPage() {
               </label>
             )}
           </div>
-          <div className="relative w-56 sm:w-64">
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500"
-              aria-hidden="true"
-            >
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" />
-            </svg>
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
-                setPage(1);
-              }}
-              placeholder="搜索文献"
-              aria-label="搜索文献"
-              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-400"
-            />
-          </div>
+          <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => {
+            e.preventDefault();
+            if (query.trim()) setFullText(query.trim().replace(/\s+/g, " "));
+          }}>
+            <div className="relative w-56 sm:w-64">
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500"
+                aria-hidden="true"
+              >
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+              <input
+                type="search"
+                maxLength={200}
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setFullText("");
+                  setPage(1);
+                }}
+                placeholder="搜索显示名或论文题名"
+                aria-label="搜索文献"
+                className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-400"
+              />
+            </div>
+            <button className="btn-secondary disabled:opacity-50" disabled={!query.trim() || !!fullText} type="submit">
+              搜全库正文
+            </button>
+          </form>
         </div>
       )}
 
       {/* 翻译进行中：内联进度卡（后台轮询驱动，与活跃阅读会话解耦；
-          提取完成（progress≥30，原文排版定型）后才可点击进入阅读页） */}
+          新建会话在提取完成后可进入，已有文献可随时返回） */}
       {runningJob && runningJob.job && (
         <div
           role="button"
@@ -594,12 +609,14 @@ export default function MainPage() {
             }
           }}
           title={
-            runningJob.job.progress >= EXTRACT_DONE
-              ? "点击进入阅读页（翻译继续中，可边译边读）"
-              : "正在结构化解析原文（公式/版式识别），完成后自动进入"
+            runningJob.kind === "doc"
+              ? "点击返回文献，重排版翻译会在后台继续"
+              : canResume
+                ? "点击进入阅读页（翻译继续中，可边译边读）"
+                : "正在结构化解析原文（公式/版式识别），完成后自动进入"
           }
           className={`card mt-5 px-4 py-3.5 animate-fade-in transition-colors duration-150 ${
-            runningJob.job.progress >= EXTRACT_DONE
+            canResume
               ? "cursor-pointer hover:border-blue-400 dark:hover:border-blue-500"
               : "cursor-default"
           }`}
@@ -612,7 +629,7 @@ export default function MainPage() {
               <span className="font-medium text-slate-900 dark:text-slate-100">
                 {runningJob.snapshot.fileName}
               </span>
-              {runningJob.job.progress >= EXTRACT_DONE && (
+              {canResume && (
                 <span className="ml-2 text-xs text-blue-600 dark:text-blue-400">
                   点击进入 →
                 </span>
@@ -642,13 +659,23 @@ export default function MainPage() {
 
       {/* 文献网格：小尺寸居中首页缩略图卡片（3 列） */}
 
-      {hasDocs && filtered.length > 0 && (
+      {fullText && (
+        <LibraryResults
+          key={fullText}
+          query={fullText}
+          docs={docs}
+          busy={!!openingId}
+          onClose={() => setFullText("")}
+          onOpen={(doc, hit) => void handleOpenDoc(doc, { hit, skipAttachCheck: true })}
+        />
+      )}
+      {visibleDocs.length > 0 && (
         <ul
           ref={gridRef}
           className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
         >
           {visibleDocs.map((d) => (
-            <li key={d.doc_id} className="group relative">
+            <li key={d.doc_id} data-doc-id={d.doc_id} className="group relative">
               {/* 卡片主体（div+role：内部还要放「⋯」按钮，避免 button 嵌套） */}
 
               <div
@@ -662,7 +689,8 @@ export default function MainPage() {
                   }
                 }}
                 title={
-                  d.file_exists === false
+                  d.status === "local" ? (d.file_exists === false ? "请重新添加同一份 PDF" : "打开原页精读")
+                  : d.file_exists === false
                     ? "源 PDF 已移动/删除：对照与紧跟模式可用，原版模式不可用"
                     : "打开已翻译文件"
                 }
@@ -712,7 +740,9 @@ export default function MainPage() {
                       value={renameDraft}
                       onChange={(e) => setRenameDraft(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") void commitRename();
+                        e.stopPropagation();
+                        if (e.nativeEvent.isComposing) return;
+                        if (e.key === "Enter") e.currentTarget.blur();
                         if (e.key === "Escape") setRenamingId(null);
                       }}
                       onBlur={() => void commitRename()}
@@ -724,14 +754,21 @@ export default function MainPage() {
                   ) : (
                     <p
                       className="line-clamp-2 min-h-[2.5em] text-sm font-medium leading-snug text-slate-900 dark:text-slate-100"
-                      title={d.title}
+                      title={d.doc_title || d.title}
                     >
                       {d.title}
                     </p>
                   )}
+                  {query.trim() && d.doc_title && !d.title.toLowerCase().includes(query.trim().toLowerCase()) && (
+                    <p className="line-clamp-2 text-xs text-slate-600 dark:text-slate-300">{d.doc_title}</p>
+                  )}
                   <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                    {d.reader === "babeldoc" && d.status !== "done"
+                    {d.status === "local" ? `本地原文 · ${d.page_count} 页`
+                      : d.status === "interrupted" ? `已中断 · 可在菜单${retryLabel(d)}`
+                      : d.status === "failed" ? "翻译未完成 · 可在操作菜单重试"
+                      : d.reader === "babeldoc" && d.status !== "done"
                       ? "对照生成中…"
+                      : d.status === "translating" ? "正在翻译…"
                       : `${d.translated_at}${d.page_count ? ` · ${d.page_count} 页` : ""}`}
                   </p>
                 </div>
@@ -774,7 +811,17 @@ export default function MainPage() {
                       setMenuDoc(null);
                     }}
                   />
-                  <div className="absolute right-4 top-11 z-30 w-44 rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
+                  <div className="absolute right-4 top-11 z-30 max-h-[58vh] w-44 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-800">
+                    <button type="button" disabled={d.file_exists === false || !d.file_path}
+                      title={d.file_exists === false ? "源 PDF 已不在库内" : "在本机逐页阅读，无需整篇翻译"}
+                      onClick={e => {
+                        e.stopPropagation();
+                        setMenuDoc(null);
+                        setStudyDoc(d);
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-700">
+                      <ReaderIcon name="study" size={14}/>原页精读
+                    </button>
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
@@ -805,7 +852,7 @@ export default function MainPage() {
                           return;
                         }
                         setRetranslateWhich(
-                          d.reader === "babeldoc" ? "babeldoc" : "typeset",
+                          d.reader === "babeldoc" || (d.status === "local" && uploadMode === "babeldoc") ? "babeldoc" : "typeset",
                         );
                         setRetranslateDoc(d);
                       }}
@@ -826,7 +873,7 @@ export default function MainPage() {
                         <path d="M3 12a9 9 0 0 1 15.5-6.2L21 8" />
                         <path d="M21 3v5h-5" />
                       </svg>
-                      重新翻译
+                      {retryLabel(d)}
                     </button>
                     <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
                     <button
@@ -899,7 +946,7 @@ export default function MainPage() {
         </ul>
       )}
 
-      {hasDocs && filtered.length > 0 && pageSize !== 0 && pageCount > 1 && (
+      {!fullText && hasDocs && filtered.length > 0 && pageSize !== 0 && pageCount > 1 && (
         <nav
           aria-label="文献分页"
           className="mt-4 flex flex-wrap items-center justify-between gap-3"
@@ -956,7 +1003,7 @@ export default function MainPage() {
 
       {/* 空文件夹：虚线空态提示（计数/搜索行已在上方显示） */}
 
-      {loaded && currentFolder && !hasDocs && (
+      {!fullText && loaded && currentFolder && !hasDocs && (
         <div className="mt-6 flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 px-6 py-14 text-center dark:border-slate-600">
           <svg
             viewBox="0 0 24 24"
@@ -981,7 +1028,7 @@ export default function MainPage() {
 
       {/* 搜索/过滤无结果 */}
 
-      {hasDocs && filtered.length === 0 && (
+      {!fullText && hasDocs && filtered.length === 0 && (
         <p className="mt-10 text-center text-sm text-slate-500 dark:text-slate-400">
           {query.trim()
             ? `没有匹配「${query}」的文献`
@@ -1003,6 +1050,14 @@ export default function MainPage() {
           <p className="text-sm text-red-700 dark:text-red-300">
             {String(error)}
           </p>
+          {!loaded && (
+            <button className="btn-secondary mt-2" onClick={() => {
+              setError(null);
+              void fetchAll().catch((e) => setError(String(e)));
+            }}>
+              重新加载文献库
+            </button>
+          )}
           {/* Key 平时不再打扰；仅认证类失败时才引导进入设置 */}
 
           {/401|403|api[ _-]?key|认证|unauthorized|invalid[ _-]?key/i.test(
@@ -1054,7 +1109,7 @@ export default function MainPage() {
       <ConfirmDialog
         open={reextract !== null}
         title={`「${reextract?.doc.title ?? ""}」的提取缓存已失效`}
-        description="应用升级后需要重新提取原文排版。将复用已有译文，只有变化的段落（如标题）会重新翻译，几乎不产生新费用。需要源文件仍在原位置。"
+        description="需要源文件来重新提取原文排版。可确认来源且与当前配置匹配的译文会被复用，其余内容可能产生 API 费用。"
         confirmText="重新提取并打开"
         onConfirm={() => {
           const doc = reextract?.doc;
@@ -1065,7 +1120,7 @@ export default function MainPage() {
             setError("请先在设置中配置 API Key，再添加文章");
             return;
           }
-          if (currentTranslationKey()) {
+          if (currentTranslationKey() || useImportQueue.getState().active || useBabelDocStore.getState().phase === "running") {
             setError("已有翻译任务进行中，请等待完成后再添加新任务");
             return;
           }
@@ -1081,27 +1136,30 @@ export default function MainPage() {
         onCancel={() => setReextract(null)}
       />
 
-      {/* 重新翻译：每次自选重跑哪一条。缓存键含模型，
-          换过模型才会真正请求接口；没换则秒开已有译文。另一条不动。 */}
+      {/* 仅重跑选定的处理方式，复用范围取决于当前服务和翻译设置。 */}
 
       <ConfirmDialog
         open={retranslateDoc !== null}
         wide
-        title={`重新翻译「${retranslateDoc?.title ?? ""}」`}
-        description="按设置里当前的模型重做所选的那一份。模型或目标语言与上次相同则沿用已有结果，不重复计费。另一份保持不动。"
-        confirmText="重新翻译"
+        title={`${retryLabel(retranslateDoc)}「${retranslateDoc?.title ?? ""}」`}
+        description={retranslateDoc?.status === "local"
+          ? "确认后会按当前设置请求翻译服务，可能产生 API 费用。仅阅读原文无需翻译。"
+          : retranslateWhich === "typeset"
+          ? "新版重排会重新检查分栏、段落和标题，保留已保存的旧版译文。匹配的段落会复用译文，分段变化、缺失或设置不同的内容可能需要重新请求并计费。"
+          : "按当前服务和模型查找已生成的对照 PDF。未找到时将重新生成，可能产生 API 费用。"}
+        confirmText={retranslateWhich === "babeldoc" ? "生成对照" : retryLabel(retranslateDoc?.reader === "babeldoc" ? null : retranslateDoc)}
         cancelText="取消"
         onConfirm={() => {
           const doc = retranslateDoc;
           const which = retranslateWhich;
           setRetranslateDoc(null);
           if (!doc?.file_path) return;
-          const { configLoaded, isConfigured } = useConfigStore.getState();
-          if (configLoaded && !isConfigured) {
-            setError("请先在设置中配置 API Key，再重新翻译");
+          const { configLoaded, isConfigured, config } = useConfigStore.getState();
+          if (!configLoaded || (which === "babeldoc" ? !config?.translate.api_key?.trim() : !isConfigured)) {
+            setError("请先在设置中配置所需的 API Key，再开始翻译");
             return;
           }
-          if (currentTranslationKey()) {
+          if (currentTranslationKey() || useImportQueue.getState().active) {
             setError("已有翻译任务进行中，请等待完成后再重新翻译");
             return;
           }
@@ -1109,10 +1167,15 @@ export default function MainPage() {
             setError("已有对照生成任务进行中，请等待完成或取消后再重新翻译");
             return;
           }
-          // 丢掉这篇的旧阅读会话，避免页签仍停在换模型前的译文上
-          useSessionsStore.getState().remove(doc.doc_id);
           if (which === "babeldoc") {
             navigatedRef.current = true;
+            if (doc.status === "local") {
+              void startBabeldocUpload(doc.file_path, `${doc.title}.pdf`).then(error => {
+                if (error) setError(error);
+                else navigate("/reader/bilingual");
+              });
+              return;
+            }
             void useBabelDocStore
               .getState()
               .start(doc.file_path, { force: true })
@@ -1122,6 +1185,7 @@ export default function MainPage() {
                   setError(bdoc.error || "重新翻译启动失败");
                   return;
                 }
+                useSessionsStore.getState().remove(doc.doc_id);
                 openBabeldocDoc(doc.file_path, doc.doc_id, doc.title);
                 navigate("/reader/bilingual");
               });
@@ -1137,7 +1201,7 @@ export default function MainPage() {
       >
         <div
           role="radiogroup"
-          aria-label="重新翻译的内容"
+          aria-label={retranslateDoc?.status === "local" ? "翻译方式" : "重新翻译的内容"}
           className="mt-3 space-y-2"
         >
           {(
@@ -1145,12 +1209,12 @@ export default function MainPage() {
               {
                 id: "babeldoc" as const,
                 title: "双语对照",
-                desc: "重新生成原版排版的对照 PDF",
+                desc: "生成保留原版排版的对照 PDF",
               },
               {
                 id: "typeset" as const,
                 title: "重排版",
-                desc: "重新提取并翻译，左右对照、紧跟和点击翻译共用这一份",
+                desc: "提取并翻译，左右对照、紧跟和点击翻译共用这一份",
               },
             ] as const
           ).map((o) => {
@@ -1208,18 +1272,24 @@ export default function MainPage() {
             .getState()
             .sessions.find(
               (s) =>
-                s.kind === "job" &&
-                s.key.startsWith(d.doc_id) &&
+                (s.key === d.doc_id || s.key.startsWith(`${d.doc_id}_`)) &&
                 s.job?.status === "running",
             );
-          if (jobSess) {
-            cancelPipeline(jobSess.key).catch(() => {
+          if (jobSess?.job) {
+            cancelPipeline(jobSess.job.id).catch(() => {
               /* 取消失败不阻塞删除：后端最多跑完这次任务（缓存照常） */
             });
-            abandonTranslation(jobSess.key);
+            abandonTranslation(jobSess.job.id);
             useSessionsStore.getState().close(jobSess.key);
           }
-          void deleteDoc(d.doc_id).catch((e) =>
+          void deleteDoc(d.doc_id).then(() => {
+            const state = useSessionsStore.getState();
+            for (const session of state.sessions) {
+              if (session.key === d.doc_id || session.key.startsWith(`${d.doc_id}_`)) {
+                state.close(session.key);
+              }
+            }
+          }).catch((e) =>
             setError(e instanceof Error ? e.message : String(e)),
           );
         }}

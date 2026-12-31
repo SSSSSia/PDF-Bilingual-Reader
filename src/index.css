@@ -2,6 +2,24 @@
 @tailwind components;
 @tailwind utilities;
 
+@layer components {
+  .read-tool {
+    @apply inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-md px-2 text-xs font-medium
+      hover:bg-slate-100 disabled:cursor-default disabled:opacity-50 dark:hover:bg-slate-800;
+  }
+  .read-row {
+    @apply w-full break-words rounded-md px-2 py-2 text-left text-[13px] leading-5 hover:bg-slate-100 dark:hover:bg-slate-800;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 64px;
+  }
+  .read-tool[aria-pressed="true"], .read-row[aria-current="true"] {
+    @apply bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-200;
+  }
+  .read-hint {
+    @apply break-words text-xs leading-5 text-slate-500 dark:text-slate-400;
+  }
+}
+
 @layer base {
   :root {
     color-scheme: light;

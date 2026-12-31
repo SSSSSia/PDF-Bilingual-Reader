@@ -1,10 +1,11 @@
 {
   "name": "pdf-bilingual-reader",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test tests/reader-hooks.test.cjs tests/library.test.mjs tests/reading.test.cjs tests/stage14.test.cjs tests/reader-tools.test.cjs tests/text-marks.test.cjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "tauri": "tauri"

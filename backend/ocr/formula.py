@@ -16,7 +16,7 @@ import re
 
 import pymupdf
 
-from cache.file_cache import read_cache, write_cache
+from cache.file_cache import ocr_profile, read_cache, write_cache
 
 # v2: 强化提示词（下标质量更好，实测 \mu_k vs \mu k） + 裸 LaTeX 包裹后处理
 # （PaddleOCR-VL 实测从不输出 $ 定界符，结果需包裹后 KaTeX 才能渲染）
@@ -63,7 +63,7 @@ def _valid_latex(text: str) -> bool:
     return any(tok in text for tok in ("$", "\\", "="))
 
 
-def formula_cache_key(pdf_hash: str, page: int, bbox: list, model: str) -> str:
+def formula_cache_key(pdf_hash: str, page: int, bbox: list, model: str, profile: str = "") -> str:
     h = hashlib.sha1()
     for part in (
         "fx",
@@ -75,15 +75,19 @@ def formula_cache_key(pdf_hash: str, page: int, bbox: list, model: str) -> str:
     ):
         h.update(part.encode("utf-8"))
         h.update(b"\x00")
+    if profile:
+        h.update(profile.encode("utf-8"))
     return h.hexdigest()
 
 
 def load_cached_formula(
-    pdf_hash: str, page: int, bbox: list, ocr_cfg: dict, cache_dir: str
+    pdf_hash: str, page: int, bbox: list, ocr_cfg: dict, cache_dir: str, *, profile: str | None = None,
 ) -> str | None:
     """流水线回填用：该公式块识别过则返回 LaTeX，否则 None（绝不触发 API）。"""
     model = (ocr_cfg or {}).get("model", "")
-    key = formula_cache_key(pdf_hash, page, bbox, model)
+    if profile is None:
+        profile = ocr_profile(ocr_cfg or {})
+    key = formula_cache_key(pdf_hash, page, bbox, model, profile)
     hit = read_cache(cache_dir, key)
     if hit and _valid_latex(hit.get("latex") or ""):
         return hit["latex"]
@@ -118,7 +122,7 @@ async def recognize_block_formula(
     ocr_cfg = ocr_cfg or {}
     model = ocr_cfg.get("model", "PaddlePaddle/PaddleOCR-VL-1.5")
     bbox = [round(float(v), 1) for v in bbox]
-    key = formula_cache_key(pdf_hash, page, bbox, model)
+    key = formula_cache_key(pdf_hash, page, bbox, model, ocr_profile(ocr_cfg))
     hit = read_cache(cache_dir, key)
     if hit and _valid_latex(hit.get("latex") or ""):
         return {"latex": hit["latex"], "cached": True}

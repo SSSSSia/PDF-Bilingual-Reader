@@ -25,6 +25,7 @@ import re
 import pymupdf
 
 from ocr.textlayer import _MD_NORM_ALPHA, _match_block, _md_norm
+from ocr.reflow import split_physical_blocks
 
 # 纯图片引用块（图表快照锚点）：渲染层已有原图，无需高亮
 _IMG_ONLY = re.compile(r"^\s*!\[[^\]]*\]\([^)]+\)\s*$")
@@ -40,6 +41,10 @@ def _norms_of(raw: list) -> tuple[list[str], list[str]]:
     norms = [_md_norm(b[4]) for b in raw]
     alphas = [_MD_NORM_ALPHA.sub("", (b[4] or "").lower()) for b in raw]
     return norms, alphas
+
+
+def _block_key(text: str) -> str:
+    return _md_norm(re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", text))
 
 
 def attach_block_bboxes(file_path: str, pages: list) -> None:
@@ -62,11 +67,18 @@ def attach_block_bboxes(file_path: str, pages: list) -> None:
         rects: dict[int, pymupdf.Rect] = {}
         norms: dict[int, list[str]] = {}
         alphas: dict[int, list[str]] = {}
+        logical_starts = {
+            p["page"]: [_block_key(b.get("original") or "") for b in p.get("blocks") or []
+                        if isinstance(b, dict)]
+            for p in pages if isinstance(p, dict) and isinstance(p.get("page"), int)
+        }
         for pno in needed:
             if 0 <= pno < len(doc):
-                raw = doc[pno].get_text("blocks")
+                raw = split_physical_blocks(doc[pno], logical_starts[pno])
                 raws[pno] = raw
-                rects[pno] = doc[pno].rect
+                # get_text 的坐标未旋转，裁剪也需在同一个坐标系内完成。
+                page = doc[pno]
+                rects[pno] = page.rect * page.derotation_matrix
                 norms[pno], alphas[pno] = _norms_of(raw)
         used: set[tuple[int, int]] = set()  # 续段消耗标记 (页号, 原始块下标)
 
@@ -94,10 +106,10 @@ def attach_block_bboxes(file_path: str, pages: list) -> None:
                 o = (b.get("original") or "").strip()
                 if not o or _IMG_ONLY.match(o):
                     continue
-                O = _md_norm(o)
+                O = _block_key(o)
                 if not O:
                     continue
-                hit = _match_block(O[:24], norms[pno], alphas[pno])
+                hit = _match_block(O, norms[pno], alphas[pno])
                 if hit is None:
                     continue
                 # 锚点段：定位锚点原始块在逻辑块归一化文本中的位置
@@ -112,21 +124,26 @@ def attach_block_bboxes(file_path: str, pages: list) -> None:
                     segs.append(s)
                 # 续段消耗：本文本页与后两页中查找逻辑块剩余文本的片段
                 # （跨页合并的续文挂在下一页页首；find 容忍列重排导致的顺序差）
-                for q in (pno, pno + 1, pno + 2):
-                    if q not in raws or pos >= len(O) or len(segs) >= _MAX_SEGS:
-                        continue
-                    for j, t in enumerate(norms[q]):
-                        if pos >= len(O) or len(segs) >= _MAX_SEGS:
+                if pos < len(O):
+                    # 匹配段落的文字顺序。开头与图中短标签重合时，应选完整续文。
+                    matches = []
+                    for q in (pno, pno + 1, pno + 2):
+                        for j, t in enumerate(norms.get(q, [])):
+                            if (len(t) < _MIN_CONT_NORM or (q, j) in used
+                                    or (q, j) == (pno, hit)):
+                                continue
+                            idx = O.find(t, pos)
+                            if idx >= 0:
+                                matches.append((idx, -len(t), q, j))
+                    for idx, neg_length, q, j in sorted(matches):
+                        if len(segs) >= _MAX_SEGS:
                             break
-                        if len(t) < _MIN_CONT_NORM or (q, j) in used:
+                        if idx < pos:
                             continue
-                        idx = O.find(t, pos)
-                        if idx < 0:
-                            continue
-                        used.add((q, j))
-                        pos = idx + len(t)
                         s = _seg(q, j)
                         if s:
+                            used.add((q, j))
+                            pos = idx - neg_length
                             segs.append(s)
                 if segs:
                     b["bboxes"] = segs

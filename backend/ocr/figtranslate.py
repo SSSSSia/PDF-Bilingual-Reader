@@ -23,10 +23,12 @@ import asyncio
 import json
 import os
 import re
+from pathlib import Path
 
 import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
+from pipeline.versions import _digest, _terms, translation_profile
 from translate.base import translate_batch, translate_text
 
 # 渲染倍率：与 textlayer._FIG_SCALE 保持一致，坐标换算共用
@@ -577,6 +579,48 @@ def _overlay_text(bg_path: str, lines: list[dict], region: list[float], out_path
 OVERLAY_VERSION = "v5"
 
 
+def _overlay_path(png: str, profile: str) -> str:
+    return png[:-4] + f".zh.{OVERLAY_VERSION}.{profile}.png"
+
+
+def cached_table_translation(original_md: str, cache_dir: str, version: dict, config: dict) -> str | None:
+    """只读当前阅读版本的表格译图。不扫描其他版本，不调用翻译或重绘。"""
+    if not cache_dir or not version or not version.get("service_id"):
+        return None
+    match = re.fullmatch(r"!\[[^\]\r\n]*\]\(([^\r\n]+)\)", original_md.strip())
+    if not match:
+        return None
+    source = Path(match[1])
+    if not re.fullmatch(r"tab_p\d+_\d+\.png", source.name):
+        return None
+    # 先排除远程路径、上级目录和无关缓存，再访问文件系统。
+    root = Path(cache_dir).absolute()
+    if source.drive.startswith("\\\\") or ".." in source.parts or not source.is_relative_to(root):
+        return None
+
+    # 整篇版本还含当时的 OCR、重排信息。用原值核对版本 id（包含术语内容）；
+    # 译图文件名只含翻译配置的 id，不应随当前 OCR 配置变动。
+    profile = translation_profile(config)
+    fields = {k: v for k, v in profile.items() if k not in ("id", "term_count")}
+    if any(version.get(k) != v for k, v in fields.items()):
+        return None
+    fields.update({k: version[k] for k in ("ocr_profile", "ocr_model", "reflow_version") if k in version})
+    if _digest({**fields, "terms": _terms(config.get("terms"))})[:20] != version.get("id"):
+        return None
+
+    overlay = Path(_overlay_path(str(source), profile["id"]))
+    try:
+        resolved = root.resolve(strict=True)
+        for path in (source, overlay):
+            if not path.resolve(strict=True).is_relative_to(resolved) or not path.is_file():
+                return None
+        if overlay.stat().st_size == 0:
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return f"![Table]({overlay.as_posix()})"
+
+
 async def translate_figure(
     sidecar_path: str, file_path: str | None = None, t_cfg: dict | None = None
 ) -> str | None:
@@ -609,7 +653,9 @@ async def translate_figure(
     source_lang = t_cfg.get("source_language", "en")
     target_lang = t_cfg.get("target_language", "zh")
 
-    zh_png = png[:-4] + f".zh.{OVERLAY_VERSION}.png"
+    # 整图与逐行翻译都按来源、模型、语向和术语隔离，避免在新服务中套用旧译文。
+    profile = translation_profile(t_cfg)["id"]
+    zh_png = _overlay_path(png, profile)
     if os.path.isfile(zh_png):
         return zh_png  # 已生成过（重复点击幂等）
 
@@ -647,6 +693,10 @@ async def translate_figure(
 
     # ---------- 图（fig_*）/ 兜底：坐标叠回 ----------
     lines = sidecar.get("lines") or []
+    if sidecar.get("translation_profile") != profile:
+        sidecar["translation_profile"] = profile
+        for line in lines:
+            line.pop("translated", None)
     if not lines:
         _last_error = "图内没有可翻译的文字（纯图形或无文本层）"
         return None  # 图里没文字（纯图形），无需译制

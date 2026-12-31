@@ -205,6 +205,44 @@ def test_parse_page_no_truncation_single_call(tmp_path):
     assert mock_call.await_count == 1
 
 
+@pytest.mark.parametrize("spanning", [False, True])
+def test_truncation_does_not_slice_an_asymmetric_column_or_a_spanning_title(tmp_path, spanning):
+    path = str(tmp_path / "article.pdf")
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=760)
+        for y in (94, 118, 142, 360, 410, 431, 460):
+            page.insert_text((42, y), "Unequal column widths require a cut in the gap between lines.", fontsize=10)
+            page.insert_text((338, y), "This column is slightly narrower than the left.", fontsize=10)
+        if spanning:
+            page.insert_text((129, 384), "Another section across both columns", fontsize=17)
+        page.set_rotation(90)
+        doc.save(path)
+    clips = []
+
+    def render(file_path, pno, clip=None, mask_regions=None):
+        clips.append(clip)
+        return b"image"
+
+    with patch("ocr.vlm_parse._vlm_call",
+               new=AsyncMock(side_effect=[("", "length"), ("one", "stop"), ("two", "stop")])), \
+            patch("ocr.vlm_parse._render_png", side_effect=render):
+        out = asyncio.run(vlm_parse.parse_page(path, 0, _CFG))
+    assert out["md"] == "one\n\ntwo" and len(clips) == 3
+    with pymupdf.open(path) as doc:
+        from ocr.reflow import page_lines
+        lines = page_lines(doc[0])
+    if spanning:
+        assert clips[1][2] == 600 and clips[2][0] == 0
+    else:
+        assert clips[1][3] == 760 and clips[2][1] == 0
+        assert 310 < clips[1][2] < 338
+    for line in lines:
+        assert sum(pymupdf.Rect(c).contains(line.box) for c in clips[1:]) == 1
+    png = vlm_parse._render_png(path, 0)
+    image = pymupdf.Pixmap(png)
+    assert image.width < image.height
+
+
 def test_parse_page_half_still_truncated_counts(tmp_path):
     """半页仍截断：结果保留但 trunc 计 2（观测漂移用）。"""
     pdf = str(tmp_path / "one.pdf")
@@ -316,7 +354,7 @@ def test_finalize_md_inserts_ref_before_caption(tmp_path):
 
 # ── 交叉校验降级────────────────────────────────────────
 
-from cache.file_cache import ocr_key, read_cache, write_cache  # noqa: E402
+from cache.file_cache import ocr_key, ocr_profile, read_cache, write_cache  # noqa: E402
 
 _GOOD_VLM_MD = (
     "# Test Paper\n\nBody text paragraph that lives outside any figure "
@@ -341,7 +379,7 @@ def test_verified_accepts_good_vlm(tmp_path):
     assert out["bag"] >= 0.90
     assert out["md"].count("![Figure](") == 1
     # 原始解析结果已落缓存（回归重放免重打 API）
-    raw = read_cache(cache_dir, ocr_key("hash1", 0, vlm_parse.VLM_PARSE_MODEL))
+    raw = read_cache(cache_dir, ocr_key("hash1", 0, vlm_parse.VLM_PARSE_MODEL, ocr_profile(_CFG)))
     assert raw and raw["md"] == _GOOD_VLM_MD
 
 
@@ -351,7 +389,7 @@ def test_verified_raw_cache_hit_skips_api(tmp_path):
     cache_dir = str(tmp_path / "cache")
     write_cache(
         cache_dir,
-        ocr_key("hash1", 0, vlm_parse.VLM_PARSE_MODEL),
+        ocr_key("hash1", 0, vlm_parse.VLM_PARSE_MODEL, ocr_profile(_CFG)),
         {"md": _GOOD_VLM_MD, "trunc": 0},
     )
     mock = AsyncMock()
@@ -388,7 +426,7 @@ def test_verified_falls_back_on_low_bag(tmp_path):
     assert "Figure 1: A test figure caption" in out["md"]
     # 低质原始解析不落缓存
     assert (
-        read_cache(cache_dir, ocr_key("hash2", 0, vlm_parse.VLM_PARSE_MODEL)) is None
+        read_cache(cache_dir, ocr_key("hash2", 0, vlm_parse.VLM_PARSE_MODEL, ocr_profile(_CFG))) is None
     )
 
 

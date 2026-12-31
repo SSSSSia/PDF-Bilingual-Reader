@@ -1,0 +1,56 @@
+[data-ink=yellow] { --ink: #fac64e; --wash: #fff3c1; }
+[data-ink=green] { --ink: #42c391; --wash: #bdf1d6; }
+[data-ink=blue] { --ink: #69a8ff; --wash: #c7e2ff; }
+[data-ink=pink] { --ink: #f48daa; --wash: #ffd6e4; }
+
+.reader-selection {
+  position: fixed;
+  z-index: 45;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 5px;
+  font-size: 13px;
+  box-shadow: 0 10px 34px #152a4b1c, 0 2px 6px #152a4b0a;
+  @apply rounded-xl border border-slate-200 bg-white text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100;
+}
+.reader-selection .selection-actions { @apply flex items-center justify-center; }
+.reader-selection button:not([data-ink]) {
+  @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 font-medium transition-colors enabled:hover:bg-slate-100 disabled:opacity-45 dark:enabled:hover:bg-slate-700;
+}
+.reader-selection .selection-actions .selection-picker { width: 20px; margin-left: -6px; }
+.reader-selection .selection-actions .selection-translate {
+  @apply bg-blue-50 text-blue-600 enabled:hover:bg-blue-100 dark:bg-blue-500/15 dark:text-blue-300 dark:enabled:hover:bg-blue-500/30;
+}
+.selection-marker { box-shadow: 0 3px var(--ink); }
+.selection-sep { width: 1px; height: 15px; margin: 0 4px; @apply bg-slate-200 dark:bg-slate-600; }
+.reader-swatches { display: flex; align-items: center; gap: 8px; }
+.reader-swatches button {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: #253555;
+  background: var(--wash);
+  border: 1px solid var(--ink);
+}
+.reader-swatches button:is(:hover,[aria-pressed="true"]) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.reader-selection .reader-swatches { justify-content: center; gap: 16px; padding-block: 12px 8px; }
+.selection-result { @apply w-[294px] max-w-full px-1; }
+.selection-actions + .selection-result { @apply mt-1.5 border-t border-slate-200 dark:border-slate-700; }
+.selection-result > p {
+  margin: 4px 6px 9px;
+  max-height: min(200px, 38vh);
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
+}
+.selection-result > div { padding-left: 6px; }
+.selection-result > div:last-child:not(:first-child) { @apply border-t border-slate-100 pt-1 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300; }
+.selection-result > div:last-child button:last-child { @apply text-blue-600 dark:text-blue-300; }
+@media (max-width: 354px) {
+  .reader-selection button:not([data-ink]) { padding-inline: 5px; }
+  .selection-result { width: 268px; }
+}

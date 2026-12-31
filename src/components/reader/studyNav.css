@@ -1,0 +1,94 @@
+.study-start { @apply flex min-w-0 items-center gap-1.5; }
+.study-start h2 { @apply mr-1 shrink-0; }
+.study-nav-trigger { @apply text-slate-600 dark:text-slate-300; }
+.study-nav-trigger[aria-expanded="true"], .study-back {
+  @apply bg-blue-50 text-blue-700 dark:bg-blue-400/10 dark:text-blue-300;
+}
+.study-navigation {
+  @apply relative z-10 shrink-0 border-b border-slate-200 bg-white outline-none dark:border-slate-700 dark:bg-slate-900;
+}
+.study-nav-strip { @apply flex items-center gap-1 px-5 py-2; }
+.study-nav-strip .read-tool { @apply h-7 px-1.5; }
+.study-nav-tabs {
+  @apply mr-2 inline-flex shrink-0 gap-0.5 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800;
+}
+.study-nav-tabs button {
+  @apply inline-flex h-6 items-center gap-1 rounded-md px-2.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100;
+}
+.study-nav-tabs button[aria-pressed="true"] {
+  @apply bg-white text-blue-700 shadow-sm dark:bg-slate-700 dark:text-blue-200;
+}
+.study-nav-info, .study-nav-summary, .study-nav-report {
+  @apply text-xs text-slate-500 dark:text-slate-400;
+}
+.study-nav-close { margin-left: auto; }
+.study-query {
+  @apply mr-1 flex min-w-0 max-w-[26rem] flex-1 items-center gap-1 rounded-md border border-slate-300 px-2.5 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-300/30 dark:border-slate-600 dark:focus-within:border-blue-400;
+}
+.study-query input { @apply h-7 min-w-0 flex-1 border-0 bg-transparent text-left outline-none; }
+.study-query span { @apply shrink-0 text-xs tabular-nums text-slate-500 dark:text-slate-400; }
+.study-nav-menu {
+  /* 双栏时跟随原页的宽度，保留两侧间距，让右侧段落和编号都可见。 */
+  width: min(440px, calc(var(--source-width) - 24px));
+  max-height: min(56vh, 560px);
+  @apply absolute left-3 top-full mt-1 flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-800;
+}
+.study-nav-summary { @apply flex shrink-0 items-center justify-between gap-2 px-4 pb-1.5 pt-3; }
+.study-nav-summary button, .study-nav-status button, .study-nav-more {
+  @apply font-medium text-blue-700 hover:underline dark:text-blue-300;
+}
+.study-nav-list { @apply min-h-0 overflow-y-auto overscroll-contain px-1.5 pb-1.5; }
+.study-nav-row {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  overflow-wrap: anywhere;
+  @apply w-full items-baseline gap-3 rounded-lg px-2.5 py-2 text-left leading-5 hover:bg-slate-50 dark:hover:bg-slate-700/60;
+}
+.study-nav-row[aria-current="true"] {
+  @apply bg-blue-50 text-blue-800 dark:bg-blue-500/15 dark:text-blue-200;
+}
+.study-nav-row small { @apply text-xs tabular-nums text-slate-500 dark:text-slate-400; }
+.study-nav-status { @apply p-3 text-sm leading-6 text-slate-500 dark:text-slate-300; }
+.study-nav-report { @apply border-t border-slate-100 px-4 py-2 dark:border-slate-700; }
+.study-nav-more { @apply w-full p-2 text-center; }
+.study-navigation mark, .study-original mark {
+  @apply rounded-sm bg-amber-200/85 text-inherit dark:bg-amber-400/35;
+}
+.study-source-hit {
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+  scroll-margin: 14px;
+  background: rgb(255 194 36 / 54%);
+  box-shadow: 0 0 0 1px #e89709;
+  mix-blend-mode: multiply;
+  border-radius: 1px;
+}
+
+@media (max-width: 609px) {
+  .study-nav-menu { width: min(440px, calc(100% - 24px)); }
+}
+@media (max-width: 955px) {
+  .study-back span { display:none; }
+  .study-start { gap:2px; }
+  .study-start .read-tool { padding-inline:6px; }
+}
+@media (max-width: 765px) {
+  .study-nav-trigger span { display:none; }
+  .study-nav-strip { padding-inline:10px; }
+}
+@media (max-width: 610px) {
+  .study-nav-tabs span { display:none; }
+  .study-nav-tabs button { padding-inline:7px; }
+  .study-nav-strip { gap:1px; padding-inline:6px; }
+  .study-nav-strip .read-tool { padding-inline:5px; }
+  .study-query { margin-right:1px; padding-inline:6px; }
+  .study-nav-tabs { margin-right:5px; }
+  .study-start { flex-wrap:wrap; }
+  .study-nav-menu { max-height: min(48vh, 420px); }
+}
+@media (max-width: 420px) {
+  .studying .flow-toggle span { display:none; }
+  .study-start h2 { font-size:13px; }
+  .study-nav-strip .read-tool { padding-inline:3px; }
+}

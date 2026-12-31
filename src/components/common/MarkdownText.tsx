@@ -7,6 +7,7 @@ import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import { assetUrl, openExternal } from "../../lib/bridge";
 import { preprocessMath } from "../../lib/mathFragment";
+import { articleReferences } from "../../lib/articleTypography";
 
 // 含中文判定（CJK 扩展 A + 基本区）
 const _CJK = /[\u3400-\u4dbf\u4e00-\u9fff]/;
@@ -28,6 +29,7 @@ const REMARK_PLUGINS: PluggableList = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS: PluggableList = [
   [rehypeKatex, { throwOnError: false, strict: false }],
 ];
+const ARTICLE_PLUGINS: PluggableList = [articleReferences, ...REHYPE_PLUGINS];
 const allowAllUrls = (url: string) => url;
 const COMPONENTS: Components = {
   // 中文斜体修正：源文粗斜体（论文标题常见）
@@ -85,12 +87,12 @@ const COMPONENTS: Components = {
  * 本地盘符路径 `D:/...` 被当作未知协议 `d:` 整个剥成空串——img src 恒为空。
  * 内容全部来自用户本地 PDF 提取，信任来源，直接原样放行。
  */
-const MarkdownTextImpl = ({ text }: { text: string }) => {
+const MarkdownTextImpl = ({ text, article = false }: { text: string; article?: boolean }) => {
   return (
     <div className="prose prose-sm prose-zoomable max-w-none dark:prose-invert sm:prose-base prose-headings:my-2 prose-p:my-1.5 prose-table:my-2 prose-li:my-0.5 prose-pre:my-2 prose-img:my-2 prose-img:rounded-lg prose-h1:text-xl prose-h1:leading-snug prose-h2:text-lg prose-h2:leading-snug prose-h3:text-base prose-h4:text-base">
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
+        rehypePlugins={article ? ARTICLE_PLUGINS : REHYPE_PLUGINS}
         urlTransform={allowAllUrls}
         components={COMPONENTS}
       >

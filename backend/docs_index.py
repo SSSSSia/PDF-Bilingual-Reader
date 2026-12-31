@@ -5,8 +5,7 @@ docs_index.json；此前管线结果只存内存 _jobs（TTL 淘汰），重启�
 无从展示。本模块只做索引层，不改动现有 KV 缓存结构（阶段 6 范围约束）。
 
 - doc_id = pdf_hash 前 16 位（与 job_id 前缀、images/ 目录名一致）；
-- file_mtime 记录翻译时的源文件 mtime：可重建 job_id（pdf_hash16_mtime），
-  重开文档时用于定位该次翻译会话；
+- file_mtime 记录源文件时间。last_completed_job 标识最后一次成功提交的执行；
 - 原子写沿用 write_cache 的 tmp + os.replace 模式，防半截 JSON；
 - 读取侧防御性容错：文件缺失/损坏一律返回空列表（索引可随时重建，
   丢索引只是丢主页列表，不影响任何缓存数据）。
@@ -30,20 +29,37 @@ def folders_path(data_dir: str) -> str:
     return os.path.join(data_dir, FOLDERS_FILENAME)
 
 
-def load_index(data_dir: str) -> list:
-    """读取全部索引记录（新翻译的在前）。缺失/损坏返回空列表。"""
+def load_index(data_dir: str, *, strict: bool = False) -> list:
+    """默认读取容错。入库前可要求严格读取，禁止把损坏的索引当空库覆盖。"""
     path = index_path(data_dir)
     if not os.path.isfile(path):
         return []
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, list) else []
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(data, list) or not all(isinstance(d, dict) for d in data):
+            raise ValueError("文献索引格式错误")
+        return data
+    except (OSError, ValueError):
+        if strict:
+            raise
         return []
 
 
-def upsert_doc(data_dir: str, doc: dict) -> None:
+def recover_interrupted(data_dir: str) -> int:
+    """后端启动时运行一次。前一进程的任务已不存在，先保留旧版本并标注中断。"""
+    docs = load_index(data_dir)
+    changed = 0
+    for doc in docs:
+        if doc.get("status") == "translating":
+            doc["status"] = "interrupted"
+            changed += 1
+    if changed:
+        _atomic_write(data_dir, docs)
+    return changed
+
+
+def upsert_doc(data_dir: str, doc: dict) -> dict | None:
     """按 doc_id upsert（新记录插队首，最近翻译排前），原子落盘。
 
     translated_at 缺省补当前本地时间；file_path 统一转绝对路径；
@@ -52,7 +68,8 @@ def upsert_doc(data_dir: str, doc: dict) -> None:
     doc_id = (doc.get("doc_id") or "").strip()
     if not doc_id:
         return
-    old = get_doc(data_dir, doc_id)
+    records = load_index(data_dir, strict=True)
+    old = next((d for d in records if d.get("doc_id") == doc_id), None)
     merged = {**doc, "doc_id": doc_id}
     if "folder_id" not in merged and old is not None:
         merged["folder_id"] = old.get("folder_id")
@@ -61,9 +78,10 @@ def upsert_doc(data_dir: str, doc: dict) -> None:
         merged["translated_at"] = time.strftime(
             "%Y-%m-%d %H:%M:%S", time.localtime()
         )
-    docs = [d for d in load_index(data_dir) if d.get("doc_id") != doc_id]
+    docs = [d for d in records if d.get("doc_id") != doc_id]
     docs.insert(0, merged)
     _atomic_write(data_dir, docs)
+    return merged
 
 
 def get_doc(data_dir: str, doc_id: str) -> dict | None:

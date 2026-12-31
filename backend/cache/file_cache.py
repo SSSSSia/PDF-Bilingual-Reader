@@ -5,8 +5,7 @@
 
 设计要点：
 - key 只依赖内容哈希，不依赖文件路径，因此文件改名/移动后缓存依然命中。
-- key 不依赖 OCR provider，后续切换 OCR 方案（见总纲 R6）无需清缓存。
-- 译文缓存引入 model/lang，换模型或换目标语言不会串味。
+- 远程服务按来源隔离，避免同名模型共用缓存。读取历史文献时保留旧键。
 """
 
 import os
@@ -14,6 +13,7 @@ import json
 import hashlib
 import tempfile
 from typing import Optional
+from urllib.parse import parse_qsl, urlsplit
 
 
 def _sha1(*parts: str) -> str:
@@ -37,13 +37,44 @@ def text_hash(text: str) -> str:
     return _sha1(text)
 
 
+def service_id(config: dict) -> str:
+    """用服务类型和端点标识来源。版本元数据不存 URL、用户名、密码或 API Key。"""
+    provider = str(config.get("provider") or "siliconflow").strip().lower()
+    url = str(config.get("api_url") or "https://api.siliconflow.cn/v1").strip()
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+        if (parts.scheme, port) in {("https", 443), ("http", 80)}:
+            port = None
+        # 网关有时用查询参数选择部署。保留路由差异，排除常见凭据参数。
+        query = sorted(
+            (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if k.lower().replace("-", "_") not in {
+                "key", "api_key", "apikey", "token", "access_token", "auth", "authorization",
+                "password", "signature", "sig",
+            }
+        )
+        endpoint = (parts.scheme, parts.hostname, port, parts.path.rstrip("/"), query)
+    except ValueError:
+        # 地址校验由实际请求负责。无效设置不应阻止打开本地快照。
+        return _sha1("invalid-service", provider, url)
+    return _sha1("service-v1", provider, json.dumps(endpoint, ensure_ascii=False))
+
+
+def ocr_profile(config: dict) -> str:
+    """原始 VLM 输出、扫描页及最终提取结果共用来源与模型标识。"""
+    return _sha1("ocr-profile", service_id(config), config.get("model") or "")
+
+
 # 缓存版本号：识别/切块/提示词策略升级时 +1，让旧缓存整体失效。
 # v2: RENDER_SCALE 1.8→2.5、max_tokens 8192→16384、切块保护表格公式、提示词重写
 # v3: 混合 OCR（文本层优先）、RENDER_SCALE 2.5、段级切块（不再句级切分）
 CACHE_VERSION = "v3"
 
 
-def ocr_key(pdf_hash: str, page: int, model: str) -> str:
+def ocr_key(pdf_hash: str, page: int, model: str, profile: str = "") -> str:
+    if profile:
+        return _sha1("ocr", CACHE_VERSION, pdf_hash, str(page), model, profile)
     return _sha1("ocr", CACHE_VERSION, pdf_hash, str(page), model)
 
 

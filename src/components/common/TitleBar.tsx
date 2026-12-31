@@ -75,7 +75,7 @@ export default function TitleBar() {
     // 翻译中 tab 不进阅读页。不在阅读页时仅激活（留在当前页看进度卡）；
     // 已在阅读页则整次忽略——激活会把提取中的半成品 pages 换进正看的文章
     const s = sessions.find((x) => x.key === key);
-    if (s?.job?.status === "running" && (s.job?.progress ?? 0) < EXTRACT_DONE) {
+    if (s?.kind === "job" && s.job?.status === "running" && s.job.progress < EXTRACT_DONE) {
       if (!isReader) activate(key);
       return;
     }
@@ -144,7 +144,7 @@ export default function TitleBar() {
             // 运行中 = 状态 running 且是当前活跃翻译任务（同一时间仅 1 个）。
             // 状态 running 但不属于活跃任务的是轮询已死亡的冻结残留——
             // 按中断呈现（红点、不显示冻结时的假百分比），实测反馈
-            const running = s.job?.status === "running" && s.key === currentTranslationKey();
+            const running = s.job?.status === "running" && s.job.id === currentTranslationKey();
             const interrupted = s.job?.status === "running" && !running;
             const failed = s.job?.status === "failed" || interrupted;
             return (

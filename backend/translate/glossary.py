@@ -1,8 +1,7 @@
 """术语表两遍法。
 
 Pass 0（本模块）：用论文标题 + 摘要 + 首批段落（~3000 字符）做一次
-LLM 请求，抽取 10–30 个关键术语及推荐译法（JSON）。按 (pdf_hash, model,
-target_lang) 落盘缓存，同一文件重跑零成本。
+LLM 请求，抽取 10–30 个关键术语及推荐译法（JSON）。按文件、服务、模型和语向缓存。
 
 Pass 2（processor 接线）：术语表经 config 注入 openai_compat 的系统提示词，
 全文译法强制一致——修复"同一术语跨批次漂移"（瓶颈分析 §3）。
@@ -13,7 +12,7 @@ Pass 2（processor 接线）：术语表经 config 注入 openai_compat 的系�
 import json
 import re
 
-from cache.file_cache import _sha1, read_cache, write_cache
+from cache.file_cache import _sha1, read_cache, service_id, write_cache
 from translate.base import translate_text
 
 _GLOSSARY_MAX = 30
@@ -35,7 +34,7 @@ def _sample_text(pages: list) -> str:
     for p in pages:
         for blk in p.get("blocks", []):
             t = (blk.get("original") or "").strip()
-            if not t or t.startswith("!["):
+            if not t or t.startswith("![") or blk.get("keep_original"):
                 continue
             parts.append(t)
             total += len(t)
@@ -71,7 +70,10 @@ async def build_glossary(
     """构建（或命中缓存）术语表。失败返回 {} 并记日志降级。"""
     model = t_cfg.get("model", "")
     target_lang = t_cfg.get("target_language", "")
-    key = _sha1("glossary", pdf_hash, model, target_lang)
+    key = _sha1(
+        "glossary", pdf_hash, service_id(t_cfg), model,
+        t_cfg.get("source_language", "zh"), target_lang,
+    )
     cached = read_cache(cache_dir, key)
     if cached and isinstance(cached.get("glossary"), dict):
         g = cached["glossary"]

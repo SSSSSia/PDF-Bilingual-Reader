@@ -1,0 +1,64 @@
+.reader-notebook { font-size: 13px; }
+.note-notice { @apply mb-3 break-words rounded-lg bg-blue-50 p-2.5 text-xs leading-5 text-blue-800 dark:bg-blue-400/10 dark:text-blue-200; }
+.note-exports { @apply mb-3 rounded-xl border border-slate-200 p-1 dark:border-slate-700; }
+.note-exports button { @apply flex w-full items-start gap-2.5 rounded-lg p-2.5 text-left font-medium hover:bg-slate-50 dark:hover:bg-slate-800; }
+.note-exports svg { @apply mt-0.5 shrink-0 text-slate-500 dark:text-slate-400; }
+.note-exports small { @apply mt-1 block text-xs font-normal leading-5 text-slate-500 dark:text-slate-400; }
+.note-confirm { @apply my-2 flex flex-wrap items-center justify-end gap-1 rounded-lg bg-slate-100 p-2 text-xs dark:bg-slate-800; }
+.note-confirm p { @apply mr-auto pl-1; }
+.note-confirm button:last-child { @apply font-medium text-rose-600 dark:text-rose-300; }
+.reader-note-actions {
+  @apply -mt-1 mb-3 flex items-center justify-between gap-1 text-xs text-slate-500 dark:text-slate-400;
+}
+.reader-note-actions button { @apply gap-1.5; }
+.reader-notes-empty { @apply mx-auto mt-12 max-w-[210px] text-center; }
+.reader-notes-empty > div {
+  @apply mx-auto mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-blue-50 text-blue-500 dark:bg-blue-500/10 dark:text-blue-300;
+}
+.reader-notes-empty h3 { @apply mb-2 text-sm font-medium; }
+.reader-notes-empty p { @apply text-[13px] leading-relaxed text-slate-500 dark:text-slate-400; }
+.reader-note {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 128px;
+  margin-bottom: 12px;
+  padding: 8px 13px 13px;
+  @apply rounded-xl border border-slate-200 bg-white transition-colors hover:border-slate-300 dark:border-slate-700 dark:bg-slate-800/60 dark:hover:border-slate-600;
+}
+.reader-note-meta { @apply flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400; }
+.reader-note-meta .read-tool { width: 27px; height: 27px; padding: 0; }
+.reader-note-meta .read-tool:last-child { margin-right: -5px; }
+.reader-note-meta .read-tool:last-child:hover { @apply bg-rose-50 text-rose-500 dark:bg-rose-500/10; }
+.reader-ink-dot { width: 9px; height: 9px; border-radius: 50%; margin-right: 3px; background: var(--ink); }
+.reader-note-body {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  line-height: 1.7;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.reader-note-body > span:first-child { border-left: 3px solid var(--ink); padding-left: 10px; }
+.reader-note-text {
+  @apply mt-2.5 block whitespace-pre-wrap border-t border-slate-100 pt-2.5 text-slate-900 dark:border-slate-700 dark:text-slate-100;
+}
+.reader-note-body:hover > span:first-child { @apply text-blue-700 dark:text-blue-300; }
+.reader-draft blockquote {
+  border-left: 3px solid var(--ink);
+  max-height: 19vh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  @apply mt-3 rounded-r-lg bg-slate-50 px-3 py-2.5 text-[13px] leading-relaxed dark:bg-slate-800;
+}
+.reader-draft .reader-swatches { margin: 20px 4px; gap: 14px; }
+.reader-draft textarea { min-height: 90px; max-height: 40vh; resize: vertical; margin-bottom: 12px; padding-block: 8px; line-height: 1.65; }
+.note-conflict { @apply mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-950 dark:bg-amber-900/30 dark:text-amber-100; }
+.note-conflict p { @apply my-1 max-h-24 overflow-auto whitespace-pre-wrap break-words; }
+.note-conflict span { @apply opacity-80; }
+.reader-draft .btn-primary { @apply h-9 rounded-lg px-4 text-[13px]; }
+.reader-saved {
+  transform: translateX(-50%);
+  @apply fixed bottom-7 left-1/2 z-40 flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-[13px] text-white shadow-lg dark:border dark:border-slate-600 dark:bg-slate-800;
+}
+.reader-saved svg { @apply text-emerald-300; }
+.reader-saved button { @apply ml-2 border-l border-slate-600 pl-3 text-blue-300 hover:text-blue-200; }

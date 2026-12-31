@@ -1,0 +1,166 @@
+/* 阅读区宽度会随侧栏变化。两种重排模式共用同一套论文排版。 */
+.article-scroll {
+  --ink: #14161b;
+  --caption: #586273;
+  --cite: #6056d6;
+  --dots: #a1a5aa;
+  --sheet: #fff;
+  background: var(--sheet);
+}
+.dark .article-scroll {
+  --ink: #e4e8ef;
+  --caption: #abb7cb;
+  --cite: #aaa8ff;
+  --dots: #748198;
+  --sheet: #111827;
+}
+.reader-article {
+  --gutter: clamp(28px, 4.5cqi, 80px);
+  --body: calc(18px * var(--reader-zoom));
+  width: 92%;
+  max-width: 72em;
+  margin-inline: auto;
+  padding-bottom: 16vh;
+  color: var(--ink);
+  font-size: var(--body);
+  font-family: "Times New Roman", "Noto Serif", "Microsoft YaHei", "PingFang SC", serif;
+  text-align: left;
+}
+.reader-article[data-layout="inline"] {
+  max-width: 52em;
+  padding-top: 1.55em;
+}
+.article-labels {
+  position: sticky;
+  top: 0;
+  z-index: 11;
+  padding-block: 11px;
+  margin-bottom: 16px;
+  background: var(--sheet);
+  color: var(--caption);
+  font: 13px/1.4 "Microsoft YaHei", sans-serif;
+  border-bottom: 1px solid color-mix(in srgb, var(--caption) 17%, transparent);
+}
+.article-labels,
+.reader-article[data-layout="parallel"] .article-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gutter);
+  align-items: start;
+}
+.reader-article > [data-read-anchor] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 9em;
+  margin-bottom: 1.45em;
+  scroll-margin-top: 55px;
+}
+.reader-article > [data-section] {
+  margin-block: 1.8em 1.55em;
+  contain-intrinsic-size: auto 3em;
+}
+.reader-article > [data-read-anchor]:first-child,
+.reader-article > .article-labels + [data-read-anchor] { margin-top: 0; }
+.reader-article > .article-figure {
+  margin: 1.6em auto;
+  contain-intrinsic-size: auto 18em;
+}
+.reader-article .article-figure .prose img { margin-block: 0; }
+.reader-article .article-figure img[alt="Formula"],
+.reader-article .article-recovered img[alt="Formula"] {
+  max-height: 6em;
+  width: auto;
+  object-fit: contain;
+  border-radius: 0;
+}
+.reader-article > .article-figure:has(+ [data-caption]) { margin-bottom: 1.05em; }
+.reader-article [data-caption] { color: var(--caption); }
+.reader-article [data-read-side] { min-width: 0; }
+.reader-article .prose.prose-zoomable {
+  font-size: var(--body);
+  color: inherit;
+  line-height: 1.41;
+  overflow-wrap: anywhere;
+  --tw-prose-headings: currentColor;
+  --tw-prose-bold: currentColor;
+  --tw-prose-links: var(--cite);
+}
+.reader-article [data-read-side="translated"] .prose {
+  font-size: calc(var(--body) * .94);
+  line-height: 1.82;
+}
+.reader-article [data-caption] [data-read-side] .prose { font-size: calc(var(--body) * .8); }
+.reader-article .prose > :first-child { margin-top: 0; }
+.reader-article .prose > :last-child { margin-bottom: 0; }
+.reader-article .prose :is(h1,h2,h3,h4,h5,h6) {
+  line-height: 1.38;
+  color: inherit;
+  text-wrap: balance;
+  font-weight: 500;
+}
+.reader-article .prose.prose-zoomable h1 { font-size: 1.42em; font-weight: 600; }
+.reader-article .prose.prose-zoomable h2 { font-size: 1.04em; }
+.reader-article .prose.prose-zoomable :is(h3,h4,h5,h6) { font-size: 1em; }
+.reader-article .prose strong { color: inherit; }
+.reader-article .prose :is(a,.article-reference) { color: var(--cite); }
+.reader-article [data-caption] .prose .article-reference { color: inherit; }
+.reader-article .prose a { text-underline-offset: .16em; font-weight: inherit; }
+.reader-article .prose .katex-display { overflow: auto hidden; padding-block: .2em; }
+.reader-article [data-read-side="translated"] .prose :is(p,li,h1,h2,h3,h4,h5,h6):not(:has(.katex-display)) {
+  text-decoration: underline dotted var(--dots);
+  text-decoration-thickness: .065em;
+  text-underline-offset: .23em;
+  text-decoration-skip-ink: none;
+}
+.reader-article[data-layout="inline"] [data-read-side="translated"] { margin-top: .53em; }
+.reader-article .article-placeholder { font: 14px/1.8 "Microsoft YaHei", sans-serif; }
+.article-recovery, .article-suspect summary {
+  font: 13px/1.65 "Microsoft YaHei", sans-serif;
+  color: var(--caption);
+}
+.article-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  border-top: solid 1px color-mix(in srgb, var(--caption) 20%, transparent);
+  padding-block: 12px;
+}
+.article-recovery button { color: var(--cite); }
+.article-recovery button:hover { text-decoration: underline; }
+.article-guard {
+  margin-bottom: 1.8em;
+  overflow-wrap: anywhere;
+}
+.article-guard figure { margin: 0 auto 1.25em; max-width: 50em; }
+.article-guard figure img { margin: 0; border: 1px solid color-mix(in srgb, var(--caption) 18%, transparent); }
+.article-guard [data-read-anchor] { scroll-margin-top: 56px; }
+.article-guard [data-read-side] { margin-bottom: 1em; }
+.article-risk-label {
+  margin-bottom: 1em;
+  padding-inline-start: .75em;
+  border-inline-start: 2px solid var(--dots);
+  color: var(--caption);
+  font: 13px/1.8 "Microsoft YaHei", sans-serif;
+}
+@media (min-width: 900px) {
+  .reader-article[data-layout="parallel"] .article-guard[data-paired="true"] {
+    display: grid;
+    align-items: start;
+    gap: var(--gutter);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.article-suspect summary { cursor: pointer; }
+.reader-article .article-recovered { margin-bottom: 1.3em; }
+.reader-article[data-layout="parallel"] .article-recovered > .prose { max-width: calc((100% - var(--gutter)) / 2); }
+
+/* 窗口仍宽但侧栏占去较多空间时，也要避免把英文挤成两条细列。 */
+@container paper (max-width: 700px) {
+  .reader-article[data-layout="parallel"] { padding-top: 1.35em; }
+  .reader-article[data-layout="parallel"] .article-row { display: block; }
+  .reader-article[data-layout="parallel"] .article-recovered > .prose { max-width: 100%; }
+  .reader-article[data-layout="parallel"] [data-read-side="translated"] { margin-top: .53em; }
+  .reader-article .article-labels { display: none; }
+  .reader-article .figure-pair > * + * { margin-top: .8em; }
+  .reader-article .article-figure { max-width: 100%; }
+}

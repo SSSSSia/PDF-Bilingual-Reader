@@ -15,19 +15,25 @@
 #   powershell -ExecutionPolicy Bypass -File scripts/build-exe.ps1 -SkipBackend
 # 跳过运行时暂存（仅调试用——正式发布必须包含运行时，否则对照功能不可用）：
 #   powershell -ExecutionPolicy Bypass -File scripts/build-exe.ps1 -SkipRuntime
+# 随包使用已下载的 PP-DocLayoutV3（文件来源见阶段 16 文档）：
+#   powershell -ExecutionPolicy Bypass -File scripts/build-exe.ps1 -LayoutModelDir D:\Models\PP-DocLayoutV3
 
 param(
     [switch]$SkipBackend,
-    [switch]$SkipRuntime
+    [switch]$SkipRuntime,
+    [string]$LayoutModelDir = ""
 )
 
 $ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+if ($LayoutModelDir -and $SkipRuntime) { throw "随包版面模型需要 BabelDOC 运行时" }
 
 $steps = 3
 $configArg = @()
 if (-not $SkipRuntime) {
     Write-Host "==> [1/$steps] 暂存 BabelDOC 运行时（tauri config 注入用）..." -ForegroundColor Cyan
     powershell -ExecutionPolicy Bypass -File scripts/build-babeldoc-runtime.ps1 -SkipZip
+    if ($LASTEXITCODE) { throw "BabelDOC 运行时准备失败" }
     # 暂存目录在 build/（vite frontendDist 之外，见 build-babeldoc-runtime.ps1 说明）
     $runtimeDir = Join-Path (Get-Location) "build/babeldoc-runtime"
     if (-not (Test-Path (Join-Path $runtimeDir "python.exe"))) {
@@ -46,6 +52,7 @@ else {
 if (-not $SkipBackend) {
     Write-Host "==> [2/$steps] 构建内嵌后端 sidecar ..." -ForegroundColor Cyan
     powershell -ExecutionPolicy Bypass -File scripts/build-backend.ps1
+    if ($LASTEXITCODE) { throw "内嵌后端打包失败" }
 }
 else {
     # 防呆（2026-09-13 实测踩坑）：-SkipBackend 跳过了含新端点的 sidecar，
@@ -60,8 +67,16 @@ else {
     Write-Host "==> [2/$steps] 跳过 sidecar 构建（-SkipBackend，源码无更新）" -ForegroundColor Yellow
 }
 
+if ($LayoutModelDir) {
+    $python = Join-Path $root ".venv\Scripts\python.exe"
+    if (-not (Test-Path -LiteralPath $python)) { $python = "python" }
+    & $python -B (Join-Path $PSScriptRoot "prepare_layout_model.py") $LayoutModelDir (Join-Path $root "src-tauri\sidecar\pdf-backend-od")
+    if ($LASTEXITCODE) { throw "本地版面模型准备失败" }
+}
+
 Write-Host "==> [3/$steps] 构建桌面应用 (tauri build) ..." -ForegroundColor Cyan
 # npm 需 Odd 转义链把 -c JSON 透传给 tauri CLI（直接引号会被 npm 剥掉）
 npm run tauri build -- $configArg
+if ($LASTEXITCODE) { throw "桌面应用打包失败" }
 
 Write-Host "完成。产物位于 src-tauri/target/release/bundle/。" -ForegroundColor Green

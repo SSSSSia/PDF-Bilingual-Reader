@@ -5,6 +5,73 @@ use std::sync::Mutex;
 use tauri::State;
 use tauri_plugin_shell::process::CommandChild;
 
+// 文件写入仅由桌面命令触发。备份源和清理目标固定为本机库，恢复只允许空目录。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn library_maintenance(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+    archive: Option<PathBuf>,
+    destination: Option<PathBuf>,
+) -> Result<String, String> {
+    let library = state.config_path.parent().ok_or("找不到文献库目录")?;
+    #[cfg(debug_assertions)]
+    let mut cmd = {
+        let _ = app;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = root.parent().ok_or("找不到开发目录")?;
+        let mut cmd = std::process::Command::new(root.join(".venv/Scripts/python.exe"));
+        cmd.arg("-B").arg(root.join("backend/main.py"));
+        cmd
+    };
+    #[cfg(not(debug_assertions))]
+    let mut cmd = {
+        use tauri::Manager;
+        let base = app.path().resource_dir().map_err(|e| e.to_string())?;
+        std::process::Command::new(base.join("pdf-backend-od").join("pdf-backend.exe"))
+    };
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    cmd.arg("--library");
+    match action.as_str() {
+        "backup" | "restore" => {
+            let dir = if action == "backup" {
+                library
+            } else {
+                destination.as_deref().ok_or("未选择恢复目录")?
+            };
+            cmd.arg(action)
+                .arg("--data-dir")
+                .arg(dir)
+                .arg("--archive")
+                .arg(archive.ok_or("未选择备份文件")?);
+        }
+        "cleanup" => {
+            cmd.arg("cleanup").arg(library);
+        }
+        _ => return Err("不支持的文献库操作".into()),
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = tauri::async_runtime::spawn_blocking(move || cmd.output())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("无法启动文献库工具，{e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = format!("{stdout}\n{stderr}").trim().to_owned();
+    if !output.status.success() {
+        return Err(if message.is_empty() {
+            "文献库操作未完成，请检查目录及可用空间".into()
+        } else {
+            message
+        });
+    }
+    Ok(message)
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AppConfig {
     pub ocr: OcrConfig,
@@ -68,9 +135,9 @@ pub async fn load_config(state: State<'_, AppState>) -> Result<String, String> {
                 provider: "siliconflow".to_string(),
                 api_key: "".to_string(),
                 api_url: "https://api.siliconflow.cn/v1".to_string(),
-                model: "deepseek-ai/DeepSeek-V4-Flash".to_string(),
-                target_language: "en".to_string(),
-                source_language: "zh".to_string(),
+                model: "Qwen/Qwen3-8B".to_string(),
+                target_language: "zh".to_string(),
+                source_language: "en".to_string(),
             },
             ui: UiConfig {
                 default_mode: "bilingual".to_string(),
@@ -161,14 +228,19 @@ pub async fn run_pipeline(
 pub async fn get_pipeline_status(
     state: State<'_, AppState>,
     job_id: String,
+    since: Option<u64>,
 ) -> Result<String, String> {
     let client = reqwest::Client::new();
     let url = format!("{}/api/pipeline/status/{}", state.fastapi_url, job_id);
     let resp = client
         .get(&url)
+        .query(&[("since", since)])
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("翻译状态请求失败 HTTP {}", resp.status()));
+    }
     let body = resp.text().await.map_err(|e| e.to_string())?;
     Ok(body)
 }

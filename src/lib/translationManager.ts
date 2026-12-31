@@ -1,6 +1,7 @@
-import { runPipeline, getPipelineStatus } from "./bridge";
-import { EXTRACT_DONE } from "./constants";
-import { usePdfStore, type BlockPatch } from "../stores/pdfStore";
+import { create } from "zustand";
+import { runPipeline, getPipelineStatus, listRunningTranslations, listDocs, openDoc } from "./bridge";
+import { mergeProgress } from "./progress";
+import { usePdfStore } from "../stores/pdfStore";
 import { useSessionsStore } from "../stores/sessionsStore";
 import { useLibraryStore } from "../stores/libraryStore";
 import type { PipelineResult, PageResult } from "../types";
@@ -10,14 +11,17 @@ import type { PipelineResult, PageResult } from "../types";
  * 模块级后台任务——翻译进行中用户可自由切换/打开其他文献（会话快照交换），
  * 轮询结果写会话注册表，仅当该会话是当前活跃会话时才镜像到 pdfStore。
  *
- * 并发策略：同一时间仅 1 个翻译任务（后端本就支持多 job 并发，这里先按
- * 用户当前需求收口；第二次添加给出明确提示，架构允许后续放开）。
+ * 并发策略：同一时间跟踪 1 个重排版任务，批量导入由文献库队列串行启动。
  */
 
 const POLL_INTERVAL_MS = 2500;
-const MAX_WAIT_MS = 30 * 60 * 1000; // 30 分钟上限，避免无限轮询
-/** 状态接口连续失败上限（网络瞬断重试，超限判定失败） */
-const MAX_POLL_ERRORS = 3;
+const STALL_NOTICE_MS = 30 * 60 * 1000;
+const MAX_RECONNECT_MS = 30_000;
+export const useTranslationNotice = create<{ message: string }>(() => ({ message: "" }));
+
+function notify(message = "") {
+  if (useTranslationNotice.getState().message !== message) useTranslationNotice.setState({ message });
+}
 
 /**
  * 提取阶段完成阈值：定义已下沉到 lib/constants.ts（sessionsStore 关闭
@@ -26,10 +30,10 @@ const MAX_POLL_ERRORS = 3;
 export { EXTRACT_DONE } from "./constants";
 
 let runningKey: string | null = null;
+let starting = false;
 
-/** 被放弃的任务 key（文献删除联动）：poll 循环见之即退出，
- * 不再写会话/镜像 pdfStore（后端取消由 API 负责，此处只管前端静默） */
-const abandoned = new Set<string>();
+// 重新接管同一任务时，旧请求即使后来才返回也不能再写入会话。
+let pollGeneration = 0;
 
 /** 当前进行中的翻译会话 key（文献库进度卡/页签用） */
 export function currentTranslationKey(): string | null {
@@ -42,80 +46,28 @@ export function currentTranslationKey(): string | null {
  * 后端任务取消经 cancelPipeline 另行请求，二者失败互不阻塞。
  */
 export function abandonTranslation(jobKey: string): void {
-  if (runningKey === jobKey) runningKey = null;
-  abandoned.add(jobKey);
-}
-
-/** pages 渐进签名 */
-function progressiveSignature(pages: PageResult[]): number {
-  let translated = 0;
-  let total = 0;
-  for (const p of pages) {
-    for (const b of p.blocks) {
-      total += 1;
-      if (b.translated) translated += 1;
-    }
-  }
-  return pages.length * 1_000_000 + total * 1_000 + translated;
-}
-
-/**
- * 轮询结果写入活跃 pdfStore。
- * 后端每次返回全量 pages，若整表 setPages 会让数百个块卡片全量重渲染
- * 。改为与 store 现有 pages 按 (page, block_id) diff：
- * - 结构变化（提取阶段新页/新块渐进到达）：兜底整表 setPages；
- * - 仅内容变化（译文流入/原文替换/公式标记）：applyBlockPatches 单次批量补丁，
- * 未触及块引用不变 → React.memo 行组件跳过重渲染。
- * 会话快照 updateSnapshot 仍存轮询全量 pages，captureActive/activate 语义不变。
- */
-function applyPagesToStore(pages: PageResult[]): void {
-  const pdf = usePdfStore.getState();
-  const prev = new Map<string, PageResult["blocks"][number]>();
-  for (const p of pdf.pages) {
-    for (const b of p.blocks) prev.set(`${b.page}-${b.block_id}`, b);
-  }
-
-  let structureChanged = false;
-  const patches: BlockPatch[] = [];
-  for (const p of pages) {
-    for (const b of p.blocks) {
-      const old = prev.get(`${b.page}-${b.block_id}`);
-      if (!old) {
-        // store 里没有的块 = 提取阶段新到达，走整表兜底
-        structureChanged = true;
-        continue;
-      }
-      const patch: BlockPatch = { page: b.page, blockId: b.block_id };
-      let changed = false;
-      if ((b.translated ?? "") !== (old.translated ?? "")) {
-        patch.translated = b.translated ?? "";
-        changed = true;
-      }
-      if ((b.original ?? "") !== (old.original ?? "")) {
-        patch.original = b.original ?? "";
-        changed = true;
-      }
-      if ((b.formula_hint ?? false) !== (old.formula_hint ?? false)) {
-        patch.formulaHint = b.formula_hint;
-        changed = true;
-      }
-      if (changed) patches.push(patch);
-    }
-  }
-
-  if (structureChanged) {
-    pdf.setPages(pages);
-  } else if (patches.length > 0) {
-    pdf.applyBlockPatches(patches);
-  }
-  // 都不满足 = 内容与结构均无实质变化，不动 store
+  if (runningKey !== jobKey) return;
+  runningKey = null;
+  pollGeneration++;
+  notify();
 }
 
 export type StartResult =
-  | { ok: true; key: string }
-  | { ok: false; reason: string };
+  | { ok: true; key: string; sessionKey: string }
+  | { ok: false; reason: string; uncertain?: boolean };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** job_id = doc_id + "_" + UUID。已有文献复用原标签，轮询和取消仍用完整任务编号。 */
+function trackOpenDocument(jobId: string, filePath: string, background = false) {
+  const [docId, suffix] = jobId.split("_", 2);
+  const sessions = useSessionsStore.getState();
+  if (!docId || !suffix || sessions.getByKey(docId)?.kind !== "doc") return;
+  sessions.updateJob(docId, { id: jobId, progress: 0, status: "running" });
+  if (!background && usePdfStore.getState().sessionKey !== docId) sessions.activate(docId);
+  void poll(jobId, filePath, docId);
+  return docId;
+}
 
 /**
  * 启动翻译并后台跟踪进度。
@@ -126,67 +78,56 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export async function startTranslation(
   filePath: string,
   fileName: string,
+  opts?: { background?: boolean },
 ): Promise<StartResult> {
-  if (runningKey) {
+  if (runningKey || starting) {
     return {
       ok: false,
       reason: "已有翻译任务进行中，请等待完成后再添加新任务",
     };
   }
-  const sessions = useSessionsStore.getState();
-  const pdf = usePdfStore.getState();
-
-  // 先停靠当前活跃会话（必须在改动 pdfStore 之前，否则快照被污染）
-  sessions.captureActive();
-
-  pdf.setLoading(true);
-  pdf.setProgress(0);
-  pdf.setError(null);
-  pdf.setResult(null);
-  pdf.setPages([]);
-  pdf.setFile({
-    name: fileName,
-    size: 0,
-    type: "application/pdf",
-    path: filePath,
-  } as any);
-  pdf.setFilePath(filePath);
-  pdf.setSessionKey(null); // job_id 未知，runPipeline 返回后再设
-
+  starting = true;
   let start: PipelineResult;
   try {
     const startStr = (await runPipeline(filePath, fileName)) as string;
     start = JSON.parse(startStr) as PipelineResult;
   } catch (e) {
-    pdf.setLoading(false);
-    return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+    // 浏览器桥接已经收到明确的非 2xx 响应，保留可操作的失败原因。
+    if (e instanceof Error && e.message.startsWith("后端请求失败:")) {
+      return { ok: false, reason: e.message };
+    }
+    // 连接在启动响应前断开时，后台可能已接到请求，不能把它重新放回等待项。
+    return { ok: false, uncertain: true, reason: "无法确认任务是否已启动，请先检查文献库和后台进度。" };
+  } finally {
+    starting = false;
   }
   if (start.status === "failed") {
-    pdf.setLoading(false);
     return { ok: false, reason: start.error ?? "流水线启动失败" };
   }
   if (!start.job_id) {
-    pdf.setLoading(false);
     // FastAPI 错误体（{"detail": "..."}）：Rust 转发层对非 2xx 也原样
     // 回传响应体，需在此显式识别，否则用户只能看到泛化的 job_id 提示
     if (start.detail) {
       return { ok: false, reason: start.detail };
     }
-    return { ok: false, reason: "后端未返回 job_id，无法跟踪处理进度" };
+    return { ok: false, uncertain: true, reason: "后端未返回 job_id，无法跟踪处理进度" };
   }
 
-  // 上传即入库：会话改用文献库副本路径（<data_dir>/files/
-  // <哈希>.pdf）——原文件移动/改名/删除后原版模式/对照/导出不受影响；
-  // 显示名不变（仍是用户选的文件名）
+  const sessions = useSessionsStore.getState();
   const libPath = start.file_path || filePath;
-  if (libPath !== filePath) {
-    pdf.setFilePath(libPath);
-    pdf.setFile({ name: fileName, size: 0, type: "application/pdf", path: libPath } as any);
-  }
-
   const key = start.job_id;
   runningKey = key;
-  pdf.setSessionKey(key);
+  const docId = trackOpenDocument(key, libPath, opts?.background);
+  if (docId) return { ok: true, key, sessionKey: docId };
+  if (!opts?.background) {
+    sessions.captureActive();
+    // 请求成功后才换入新会话，启动失败不清空正在阅读的文章。
+    usePdfStore.setState({
+      file: { name: fileName, size: 0, type: "application/pdf", path: libPath } as unknown as File,
+      filePath: libPath, sessionKey: key, isLoading: true, progress: 0,
+      currentPage: 0, pages: [], result: null, error: null,
+    });
+  }
   sessions.register({
     key,
     title: fileName.replace(/\.pdf$/i, ""),
@@ -199,10 +140,10 @@ export async function startTranslation(
       result: null,
       error: null,
     },
-    job: { progress: 0, status: "running" },
+    job: { id: key, progress: 0, status: "running" },
   });
   void poll(key, libPath);
-  return { ok: true, key };
+  return { ok: true, key, sessionKey: key };
 }
 
 /**
@@ -214,10 +155,13 @@ export async function startTranslation(
 export function attach(
   jobId: string,
   filePath: string,
+  title?: string,
 ): { ok: true } | { ok: false; reason: string } {
-  if (runningKey) {
+  if (runningKey || starting) {
     return { ok: false, reason: "已有翻译任务进行中，无法重复接管" };
   }
+  runningKey = jobId;
+  if (trackOpenDocument(jobId, filePath)) return { ok: true };
   const sessions = useSessionsStore.getState();
   const pdf = usePdfStore.getState();
 
@@ -228,7 +172,7 @@ export function attach(
   pdf.setError(null);
   pdf.setResult(null);
   pdf.setPages([]); // 首次 poll 的 diff 会因结构变化整表灌入后端已有 pages
-  const fileName = (filePath.split(/[\\/]/).pop() ?? filePath).replace(
+  const fileName = (title || filePath.split(/[\\/]/).pop() || filePath).replace(
     /\.pdf$/i,
     "",
   );
@@ -241,7 +185,6 @@ export function attach(
   pdf.setFilePath(filePath);
   pdf.setSessionKey(jobId);
 
-  runningKey = jobId;
   sessions.register({
     key: jobId,
     title: fileName,
@@ -254,99 +197,138 @@ export function attach(
       result: null,
       error: null,
     },
-    job: { progress: 0, status: "running" },
+    job: { id: jobId, progress: 0, status: "running" },
   });
   void poll(jobId, filePath);
   return { ok: true };
 }
 
-/** 后台轮询：写会话注册表；活跃会话同步镜像 pdfStore（渐进渲染体验不变） */
-async function poll(key: string, filePath: string): Promise<void> {
-  const deadline = Date.now() + MAX_WAIT_MS;
-  let lastSig = -1;
-  let errorCount = 0;
+/** 任务记录可能已因后端重启或 TTL 消失。只认相同任务写入的版本，不能拿早前译文冒充成功。 */
+async function recoverCompleted(key: string): Promise<PipelineResult | null> {
+  const { docs } = await listDocs();
+  const doc = docs.find((d) => d.last_completed_job === key && d.status === "done");
+  if (!doc) return null;
+  const { pages } = await openDoc(doc.doc_id, doc.active_version);
+  return { job_id: key, pages, active_version: doc.active_version, status: "done", progress: 100 };
+}
 
-  while (Date.now() < deadline) {
-    if (abandoned.has(key)) {
-      abandoned.delete(key);
-      return;
-    }
+/** 限制单次状态查询的等待时间，不限制后端处理整篇论文的时间。 */
+async function statusRead<T>(request: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([request, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("进度查询超时")), 45_000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 后台轮询：断线时保留会话及已读页，恢复只发查询，不重新提交翻译。 */
+async function poll(key: string, filePath: string, sessionKey = key): Promise<void> {
+  const generation = ++pollGeneration;
+  let lastChange = Date.now();
+  let lastProgress = 0;
+  let revision = 0;
+  let pages: PageResult[] = [];
+  let errorCount = 0;
+  notify();
+
+  while (generation === pollGeneration) {
     let status: PipelineResult;
     try {
-      const statusStr = (await getPipelineStatus(key)) as string;
+      const statusStr = await statusRead(getPipelineStatus(key, revision));
+      if (generation !== pollGeneration) return;
       status = JSON.parse(statusStr) as PipelineResult;
+      if (!["running", "failed", "done", "unknown"].includes(status.status) || status.job_id !== key) {
+        throw new Error("进度响应与任务不匹配");
+      }
+      if (status.status === "unknown") {
+        const running = await statusRead(listRunningTranslations());
+        if (generation !== pollGeneration) return;
+        if (running.some((job) => job.job_id === key)) throw new Error("等待任务进度同步");
+        const completed = await statusRead(recoverCompleted(key));
+        if (generation !== pollGeneration) return;
+        if (!completed) {
+          fail(key, "后台已无此任务，未发现对应的完成记录。请检查文献库，尚未重新提交。", sessionKey);
+          return;
+        }
+        status = completed;
+      }
       errorCount = 0;
     } catch {
+      if (generation !== pollGeneration) return;
       errorCount += 1;
-      if (errorCount >= MAX_POLL_ERRORS) {
-        fail(key, "连接后端失败，翻译已中断，请重新处理该文件");
-        return;
+      revision = 0;
+      // 状态列表只含正在执行的任务。查不到也可能刚完成，必须继续核对原任务 ID。
+      notify("暂时无法获取翻译进度，正在重新连接。已保留当前内容，不会重新提交。");
+      if (errorCount >= 3) {
+        const running = await statusRead(listRunningTranslations()).catch(() => []);
+        if (generation !== pollGeneration) return;
+        const match = running.find((job) => job.job_id === key);
+        if (match) {
+          notify(`后台仍在翻译（${Math.round(match.progress)}%），正在恢复阅读内容。`);
+        }
       }
-      await sleep(POLL_INTERVAL_MS);
+      await sleep(Math.min(MAX_RECONNECT_MS, POLL_INTERVAL_MS * 2 ** (errorCount - 1)));
       continue;
     }
 
     const progress = Math.min(100, status.progress ?? 0);
-    const jobStatus =
-      status.status === "done"
-        ? "done"
-        : status.status === "failed"
-          ? "failed"
-          : "running";
-    useSessionsStore.getState().updateJob(key, { progress, status: jobStatus });
-
-    if (status.status === "unknown") {
-      fail(key, "任务已过期或后端已重启，请重新处理该文件");
-      return;
+    if (progress !== lastProgress || revision !== (status.revision ?? 0)) {
+      lastChange = Date.now();
+      lastProgress = progress;
+    }
+    const stalled = status.status === "running" && Date.now() - lastChange >= STALL_NOTICE_MS;
+    notify(stalled ? "后台任务仍在运行，已超过 30 分钟没有新进度，将继续跟踪。" : "");
+    const sessions = useSessionsStore.getState();
+    if (status.status === "running") {
+      sessions.updateJob(sessionKey, { id: key, progress, status: "running" });
     }
 
-    // 渐进回传：pages 就绪（OCR 完成后）即渲染原文，译文随后逐段流入
-    const pages = status.pages ?? [];
-    if (pages.length > 0) {
-      const sig = progressiveSignature(pages);
-      if (sig !== lastSig) {
-        lastSig = sig;
-        useSessionsStore.getState().updateSnapshot(key, { pages });
-        const pdf = usePdfStore.getState();
-        if (pdf.sessionKey === key) {
-          applyPagesToStore(pages);
-          pdf.setProgress(progress);
-        }
+    // 首次、断线或结构变化回传全量，其余响应只包含发生变化的块。
+    const previous = pages;
+    pages = mergeProgress(pages, status);
+    revision = status.revision ?? 0;
+    // 仅新建翻译会话渐进展示。补跑保留原文和当前版本，成功后一次换入。
+    if (sessionKey === key) {
+      if (pages !== previous) sessions.updateSnapshot(key, { pages });
+      const active = usePdfStore.getState();
+      if (active.sessionKey === key) {
+        if (pages !== previous) active.setPages(pages);
+        if (progress !== active.progress) active.setProgress(progress);
       }
     }
+    status = { ...status, pages, patches: undefined };
 
     if (status.status === "done") {
-      useSessionsStore
-        .getState()
-        .updateSnapshot(key, { pages, result: status, error: null });
-      useSessionsStore.getState().updateJob(key, { progress: 100, status: "done" });
-      const pdf = usePdfStore.getState();
-      if (pdf.sessionKey === key) {
-        applyPagesToStore(pages);
-        pdf.setResult(status);
-        pdf.setProgress(100);
-        pdf.setLoading(false);
+      const snapshot = { pages, result: status, error: null };
+      sessions.updateJob(sessionKey, { id: key, progress: 100, status: "done" }, snapshot);
+      if (usePdfStore.getState().sessionKey === sessionKey) {
+        usePdfStore.setState({ ...snapshot, progress: 100, isLoading: false });
       }
-      runningKey = null;
-      await maybeRekey(key, filePath); // 完成后刷新文献库并对齐 doc_id
+      await refreshLibrary(filePath, sessionKey === key ? key : undefined);
+      if (generation === pollGeneration) runningKey = null;
       return;
     }
     if (status.status === "failed") {
-      fail(key, status.error ?? "处理失败，请重试");
+      fail(key, status.error ?? "处理失败，请重试", sessionKey);
+      void useLibraryStore.getState().fetchAll().catch(() => {});
       return;
     }
 
-    await sleep(POLL_INTERVAL_MS);
+    await sleep(stalled ? 10_000 : POLL_INTERVAL_MS);
   }
-  fail(key, "处理超时，请稍后重试");
 }
 
-function fail(key: string, message: string): void {
+function fail(key: string, message: string, sessionKey: string): void {
+  notify();
   const sessions = useSessionsStore.getState();
-  const prev = sessions.getByKey(key)?.job?.progress ?? 0;
-  sessions.updateJob(key, { progress: prev, status: "failed" });
-  sessions.updateSnapshot(key, { error: message });
+  const prev = sessions.getByKey(sessionKey)?.job?.progress ?? 0;
+  sessions.updateJob(sessionKey, { id: key, progress: prev, status: "failed", error: message },
+    sessionKey === key ? { error: message } : undefined);
   runningKey = null;
+  if (sessionKey !== key) return;
   const pdf = usePdfStore.getState();
   if (pdf.sessionKey === key) {
     pdf.setError(message);
@@ -355,9 +337,10 @@ function fail(key: string, message: string): void {
 }
 
 /** 翻译完成后：刷新文献库列表；会话 key 从 job_id 对齐到 doc_id（与文献库一致） */
-async function maybeRekey(key: string, filePath: string): Promise<void> {
+async function refreshLibrary(filePath: string, key?: string): Promise<void> {
   try {
-    await useLibraryStore.getState().fetchAll();
+    await statusRead(useLibraryStore.getState().fetchAll());
+    if (!key) return;
     const doc = useLibraryStore
       .getState()
       .docs.find((d) => d.file_path === filePath);

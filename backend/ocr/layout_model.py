@@ -1,13 +1,12 @@
 r"""版面检测信号源接入层。
 
-DocLayout-YOLO 经随包 BabelDOC 运行时子进程推理（layout_worker.py），
+本地 PP-DocLayoutV3 或原 DocLayout-YOLO 经随包 BabelDOC 运行时子进程推理（layout_worker.py），
 主后端只消费 NDJSON 区域 JSON——onnxruntime 永不进主后端 venv（打包
-段错误事故防复发）。区域按页缓存（伪模型名 doclayout-v1，
-ocr_key 内容寻址），回归重放/重开文档零成本。
+段错误事故防复发）。两套模型按文件和页码独立缓存。
 
 区域 schema（PDF 点坐标）：
     {"label": "title"|"abandon"|"table"|..., "conf": 0.0~1.0,
-     "bbox": [x0, y0, x1, y1]}
+     "bbox": [x0, y0, x1, y1]}，排序模型另有原始类别 role 和阅读序号 order。
 
 失败语义（兜底的入口）：运行时缺失 / worker 崩溃 / 停止输出 →
 regions 对该页恒返回 None，调用方（vlm_parse）自动落回字号证据——
@@ -16,12 +15,28 @@ regions 对该页恒返回 None，调用方（vlm_parse）自动落回字号证�
 import asyncio
 import json
 import os
+import subprocess
+import sys
 
 from cache.file_cache import ocr_key, read_cache, write_cache
 
 # 区域缓存的伪模型名（ocr_key 的 model 位）。仅在区域产出协议变化
 # （类别表/坐标口径/去重规则）时 bump 版本后缀。
 LAYOUT_CACHE_MODEL = "doclayout-v1"
+ORDERED_CACHE_MODEL = "pp-doclayout-v3-46bbdf18-v1"
+
+
+def ordered_model_path(data_dir: str | None = None) -> str | None:
+    """仅查找随包或数据目录内已准备的权重。模型缺失时保留原管线。"""
+    roots = [data_dir]
+    if getattr(sys, "frozen", False):
+        roots.insert(0, os.path.dirname(os.path.abspath(sys.executable)))
+    for root in roots:
+        if root:
+            path = os.path.join(root, "models", "PP-DocLayoutV3", "inference.onnx")
+            if os.path.isfile(path):
+                return path
+    return None
 
 # worker 单行输出静默上限（秒）：worker 每页必出一行（含空 regions），
 # 静默即挂死——首行前的模型加载 ~3s + 偶发权重下载，150s 足够宽。
@@ -53,7 +68,7 @@ def _iou(a: list, b: list) -> float:
 
 
 def dedupe_regions(regions: list) -> list:
-    """置信下限 + 同 label IoU 判重。输入顺序无关，输出按 (y0, x0) 稳定排序。"""
+    """置信度过滤并去除同类重叠区域，优先保留模型阅读顺序。"""
     kept: list[dict] = []
     candidates = [
         r for r in regions or []
@@ -68,7 +83,7 @@ def dedupe_regions(regions: list) -> list:
         ):
             continue
         kept.append(reg)
-    kept.sort(key=lambda r: (r["bbox"][1], r["bbox"][0]))
+    kept.sort(key=lambda r: (r.get("order", 0), r["bbox"][1], r["bbox"][0]))
     return kept
 
 
@@ -101,6 +116,8 @@ class LayoutProvider:
         self.pdf_hash = pdf_hash
         self.cache_dir = cache_dir
         self.data_dir = data_dir
+        self.ordered_path = ordered_model_path(data_dir)
+        self.cache_model = ORDERED_CACHE_MODEL if self.ordered_path else LAYOUT_CACHE_MODEL
         self._python_exe = python_exe
         # page -> Future（list[dict] | None）。缓存命中的页 start 时即 resolve。
         self._futures: dict[int, asyncio.Future] = {}
@@ -127,7 +144,7 @@ class LayoutProvider:
         for pno in pages:
             fut = loop.create_future()
             self._futures[pno] = fut
-            hit = read_cache(self.cache_dir, ocr_key(self.pdf_hash, pno, LAYOUT_CACHE_MODEL))
+            hit = read_cache(self.cache_dir, ocr_key(self.pdf_hash, pno, self.cache_model))
             if hit and isinstance(hit.get("regions"), list):
                 fut.set_result(hit["regions"])
                 self.stats["cached"] += 1
@@ -173,8 +190,11 @@ class LayoutProvider:
             _worker_path(),
             self.file_path,
             pages_arg,
+            *([self.ordered_path] if self.ordered_path else []),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=1024 * 1024,  # 密集页可能输出大量行内公式区域
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             env=env,
         )
 
@@ -211,7 +231,8 @@ class LayoutProvider:
                 if msg.get("done"):
                     self.status = "done"
                     for pno in pending:
-                        self._futures[pno].set_result(None)
+                        if not self._futures[pno].done():
+                            self._futures[pno].set_result(None)
                     return
                 pno = msg.get("page")
                 if not isinstance(pno, int) or pno not in pending:
@@ -220,14 +241,19 @@ class LayoutProvider:
                 regions = msg.get("regions")
                 if not isinstance(regions, list):
                     regions = []
-                write_cache(
-                    self.cache_dir,
-                    ocr_key(self.pdf_hash, pno, LAYOUT_CACHE_MODEL),
-                    {"regions": regions},
-                )
+                try:
+                    write_cache(
+                        self.cache_dir,
+                        ocr_key(self.pdf_hash, pno, self.cache_model),
+                        {"regions": regions},
+                    )
+                except OSError as exc:
+                    print(f"[layout] 第 {pno+1} 页仅使用本次检测结果，无法写缓存: {exc}")
                 self.stats["model"] += 1
                 if not self._futures[pno].done():
                     self._futures[pno].set_result(regions)
+        except Exception as exc:
+            self._fail(f"读取版面区域失败: {exc}")
         finally:
             # 先摘除自身引用再 close，防 close 对当前任务 cancel/await
             self._reader = None
@@ -285,6 +311,9 @@ class LayoutProvider:
     async def close(self) -> None:
         """回收子进程与后台任务（幂等；正常收尾后 worker 已自行退出）。"""
         self._closing = True
+        for fut in self._futures.values():
+            if not fut.done():
+                fut.set_result(None)
         current = asyncio.current_task()
         if self._reader is not None and not self._reader.done():
             self._kill_proc()  # 收尾路径取消时确保子进程不残留

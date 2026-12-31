@@ -1,18 +1,19 @@
-"""文本层直接提取（修复"OCR 内容不全"的核心）。
+"""用电子版 PDF 的文字层生成 Markdown，结合原页字形、书签和版面区域修正结构。
 
-大量 PDF 是电子版（Word/LaTeX 导出），自带完整文本层——直接提取可拿到
-100% 完整的文字与结构，零 API 成本、秒级完成，远优于视觉模型"看图识字"。
-只有无文本层的扫描页/图片页才需要回退视觉 OCR（见 pipeline/processor.py）。
-
-pymupdf4llm 基于 PyMuPDF，输出带标题/加粗/表格结构的 Markdown，
-并可把页内嵌入图片导出为文件、在 Markdown 中保留引用
-（"图片随排版流展示"）。
+图表在本地生成快照。混排、缺字或无文字层页面仍可能需要视觉识别。
 """
 import os
 import re
 import unicodedata
+from bisect import bisect_right
+from collections import Counter
 
 import pymupdf
+from ocr.structure import FENCE, markdown_blocks, norm as _md_norm, promote_titles
+from ocr.reflow import clean_text_fragments, page_lines, column_gutter, physical_text_boxes, repair_page
+from ocr.display_math import snapshot_equations
+from ocr.math_layout import ordered_math_blocks
+from ocr.ruled_tables import ruled_tables
 
 # pymupdf/pymupdf4llm 版本钉扎在 1.26.4/0.0.27：
 # pymupdf4llm≥1.28 引入的 Layout 引擎（onnx 版面模型）有两个致命问题——
@@ -45,15 +46,10 @@ _U_TAG = re.compile(r"</?u>", re.IGNORECASE)
 # 左栏自上而下 → 右栏自上而下。判定保守：段落→原始块文本前缀匹配须
 # 命中大多数（少数措辞漂移段跟随邻段，见函数内）、左右两侧各 ≥3 个
 # 窄块、x 范围有干净分栏沟，否则原样返回。
-_MD_NORM = re.compile(r"[^a-z0-9]+")
 _MD_NORM_ALPHA = re.compile(r"[^a-z]+")
 _COL_WIDE = 0.55  # 块宽超过页宽此比例视为通栏（标题/摘要横排）
 # 纯图片引用段（快照锚定插入的 ![Figure](path) 单段）
 _IMG_ONLY = re.compile(r"^\s*!\[[^\]]*\]\([^)]+\)\s*$")
-
-
-def _md_norm(s: str) -> str:
-    return _MD_NORM.sub("", (s or "").lower())
 
 
 def _match_block(h: str, norms: list[str], norms_alpha: list[str]) -> int | None:
@@ -66,7 +62,18 @@ def _match_block(h: str, norms: list[str], norms_alpha: list[str]) -> int | None
     匹配几乎所有段落（ 6 段全配到一个 w=17 的残块上，
     排序 key 全为垃圾坐标）；<4 字符的头/块过短，宁可不配（跟随邻段）。"""
     if len(h) < 4:
+        if len(h) >= 2 and re.search(r"[\u3400-\u9fff]", h) and norms.count(h) == 1:
+            return norms.index(h)
         return None
+    for i, t in enumerate(norms):
+        if t == h:
+            return i
+    if len(h) > 24:
+        # 同页两段开头雷同，先比较完整原文，再回退到前缀窗口。
+        for i, t in enumerate(norms):
+            if t and (h in t or (len(t) > 24 and h.startswith(t))):
+                return i
+        h = h[:24]
     ha = _MD_NORM_ALPHA.sub("", h.lower())
     for i, t in enumerate(norms):
         if t and (h in t or (len(t) >= 4 and h.startswith(t[:24]))):
@@ -85,7 +92,7 @@ def _column_reading_order(raw_blocks: list, md: str, col_rects: list | None = No
     （左右各 ≥3 窄块）失败的页（右栏整栏一个粗粒度文本块，
     VLM 输出整页乱序而重排被拦）用区域级判定兜底：剔除通栏区域后左右
     各 ≥2 且栏沟干净即确证双栏。None（textlayer 降级路径）= 仅块级判定。"""
-    paras = [p for p in re.split(r"\n\s*\n", md) if p.strip()]
+    paras = markdown_blocks(md)
     if len(paras) < 5:
         return md
     rects = [pymupdf.Rect(b[:4]) for b in raw_blocks]
@@ -95,7 +102,7 @@ def _column_reading_order(raw_blocks: list, md: str, col_rects: list | None = No
     keys: list[tuple[int, float, int] | None] = []
     matched: list[tuple[pymupdf.Rect, bool, bool] | None] = []  # (rect, right, wide)
     for idx, p in enumerate(paras):
-        h = _md_norm(p)[:24]
+        h = _md_norm(p)
         hit = _match_block(h, norms, norms_alpha) if h else None
         if hit is None:
             keys.append(None)
@@ -158,7 +165,15 @@ def _column_reading_order(raw_blocks: list, md: str, col_rects: list | None = No
             or max(r.x1 for r in cl) > min(r.x0 for r in cr) + 5
         ):
             return md  # 不像双栏（块级/区域级均未确证）
-    ordered = sorted(range(len(paras)), key=lambda i: keys[i])
+    # 中间的通栏标题/摘要结束上一组双栏。必须先读完上方右栏，再开始下方左栏。
+    breaks = sorted({m[0].y0 for m in matched if m and m[2]})
+
+    def order(idx):
+        side, top, anchor = keys[idx]
+        band = bisect_right(breaks, top)
+        return band, side, top, anchor
+
+    ordered = sorted(range(len(paras)), key=order)
     return "\n\n".join(paras[i] for i in ordered)
 
 # 上/下标字符映射：把 <sup>12</sup> 转成 ¹²，语义不丢失且不再是裸 HTML
@@ -340,11 +355,16 @@ def _md_plain(s: str) -> str:
     return _MD_NORM_S.sub("", s).lower()
 
 
-def _split_glued_columns(md: str) -> str:
-    paras = md.split("\n\n")
-    plains = [_md_plain(p) for p in paras]
+def _split_glued_columns(md: str, headings=(), lines=()) -> str:
+    paras = markdown_blocks(md)
+    physical = physical_text_boxes(lines)
+    observed = {}
+    plains = ["" if FENCE.match(p) else _md_plain(p) for p in paras]
     result: list[str] = []
     for i, para in enumerate(paras):
+        if FENCE.match(para):
+            result.append(para)
+            continue
         others = "\n".join(plains[:i] + plains[i + 1:])
         # 1) 行中孤立节标题拆分（标题前 ≥40 字符视为粘连前文）；
         #    拆出的标题升级为 ## 与正常提取产物一致
@@ -355,12 +375,23 @@ def _split_glued_columns(md: str) -> str:
             else [para]
         )
         for seg in segs:
+            # 已在 PDF 中找到完整原行或文本块时，物理出现次数比共享前缀/句尾更可靠。
+            # 否则只改过编号的多条记录，可能各自被另一条相似记录误判为跨栏重影。
+            source = " ".join(re.sub(r"^#{1,6}\s+", "", seg).split())
+            if source not in physical:
+                source = re.sub(r"(\*\*|__)(.+?)\1", r"\2", source)
+            copies = len(physical.get(source, ()))
+            if copies:
+                if observed.get(source, 0) < copies:
+                    result.append(seg)
+                    observed[source] = observed.get(source, 0) + 1
+                continue
             # 结构性标题段（# 开头）豁免规则②③：
             # ACM 引用段/页眉行里合法含有标题全文，标题段的"尾部窗口在其它
             # 段落出现"并非跨栏吸入而是正常引用——据此截除会把整段标题截空；
             # 规则③同理（标题是后续段的自然前缀情形不适用）。标题去留交给
             # 规则①（粘连拆分升级）与 processor 页眉剔除（# 前缀块豁免）。
-            is_heading = seg.lstrip().startswith("#")
+            is_heading = seg.lstrip().startswith("#") or _md_norm(seg) in headings
             # 2) 段尾跨栏重复片段截除：尾部窗口（词数从多到少）归一化后
             #    在其它段落中完整出现 → 该片段是吸进来的右栏内容，
             #    截除（内容已在别处，无损失）；截除后前文过短则整段丢弃
@@ -421,17 +452,31 @@ def _merge_rects(rects: list, gap: float = 0.0) -> list:
     return rects
 
 
+def _table_boxes(page) -> list:
+    """网格表和三线表各自独立检测，部分损坏的矢量对象不应阻断正文提取。"""
+    boxes = []
+    try:
+        boxes.extend(pymupdf.Rect(t.bbox) for t in page.find_tables().tables)
+    except Exception:
+        pass
+    try:
+        boxes.extend(ruled_tables(page))
+    except Exception as exc:
+        print(f"[figure] p{page.number + 1}: 三线表检测失败: {exc}")
+    return boxes
+
+
 def _figure_regions(
     page,
     debug: bool = False,
     extra_regions: list | None = None,
     text_regions: list | None = None,
     caption_regions: list | None = None,
+    table_boxes: list | None = None,
 ) -> list:
     """检测页面的图/表区域（栅格图 + 矢量绘图簇 + 表格统一处理）。
 
-    表格也按图片快照（既定决策：文本表格转 markdown 必错位；
-    find_tables 的 bbox 直接作为候选区域，borderless/booktabs 表也能命中）。
+    表格按图片快照。网格表和三线表的边界可从 PDF 本身获取。
 
     extra_regions：版面模型（DocLayout-YOLO）的 table/figure
     区域矩形，作为额外候选并入同一条漏斗（合并/面积/文本密度过滤）——
@@ -474,11 +519,7 @@ def _figure_regions(
         rects.extend(page.cluster_drawings())
     except Exception:
         pass
-    # 表格 bbox 直接作为候选（一次检测；失败不阻断）
-    try:
-        rects.extend(pymupdf.Rect(t.bbox) for t in page.find_tables().tables)
-    except Exception:
-        pass
+    rects.extend(_table_boxes(page) if table_boxes is None else table_boxes)
     if extra_regions:
         rects.extend(pymupdf.Rect(r) for r in extra_regions)
     merged = _merge_rects(rects, gap=_MERGE_GAP)
@@ -597,14 +638,48 @@ def _clamp_by_captions(
     return out
 
 
-def _figure_inner_text_rects(page, regions: list) -> list:
+def _region_text_blocks(page, regions: list) -> list:
+    """当 PDF 把表注或相邻正文与单元格编码在同一个块里时，按遮罩边界拆块。"""
+    blocks = page.get_text("blocks")
+    if not regions:
+        return blocks
+    lines_by_block = None
+    out = []
+    for b in blocks:
+        if "\n" not in b[4].strip() or not any(pymupdf.Rect(b[:4]).intersects(r) for r in regions):
+            out.append(b)
+            continue
+        if lines_by_block is None:
+            flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+            lines_by_block = {x["number"]: x.get("lines", [])
+                              for x in page.get_text("dict", flags=flags)["blocks"]}
+        runs = []
+        for line in lines_by_block.get(b[5], []):
+            box = pymupdf.Rect(line["bbox"])
+            text = "".join(s["text"] for s in line["spans"])
+            inside = not _FIG_CAPTION_LINE.match(text) and any(
+                (box & r).get_area() >= .6 * max(box.get_area(), 1) for r in regions
+            )
+            if not runs or runs[-1][0] != inside:
+                runs.append([inside, box, [text]])
+            else:
+                runs[-1][1] |= box
+                runs[-1][2].append(text)
+        if len(runs) < 2:
+            out.append(b)
+        else:
+            out.extend((*box, "\n".join(lines) + "\n", *b[5:]) for _, box, lines in runs)
+    return out
+
+
+def _figure_inner_text_rects(page, regions: list, raw_blocks=None) -> list:
     """返回图表区域内部的文本块 bbox。
 
     图/表内部的文字（表格数字、轴标签、图例）若按正文提取会变成乱码段落
     且被重复翻译——快照图已"原模原样"包含它们，文本层必须剔除。
     图注文本块（Figure N/图 N 开头）豁免，保住 _insert_figures 的锚点。"""
     out: list = []
-    for b in page.get_text("blocks"):
+    for b in raw_blocks if raw_blocks is not None else _region_text_blocks(page, regions):
         r = pymupdf.Rect(b[0], b[1], b[2], b[3])
         if r.is_empty:
             continue
@@ -628,8 +703,6 @@ def _region_lines(page, region) -> list[dict]:
 
     坐标为页面坐标（与 region 同系）；图注行豁免——它由正文文本层
     负责翻译，不进译制图。"""
-    import json
-
     lines: list[dict] = []
     try:
         d = page.get_text("dict", clip=region)
@@ -680,11 +753,13 @@ def _absorb_header_lines(page, r) -> None:
         top = min(w[1] for w in cands)
         # 该行按词间隙切段，≥2 段才算表头行
         line = sorted((w for w in cands if w[1] <= top + 3), key=lambda w: w[0])
-        segs, cur = 1, line[0]
+        # 编号与节名之间的制表位也是大空隙，绝不能用来把标题吸进截图。
+        if _section_level(" ".join(w[4] for w in line)) is not None:
+            return
+        segs = 1
         for a, b in zip(line, line[1:]):
             if b[0] - a[2] > 10:
                 segs += 1
-            cur = b
         if segs < 2:
             return
         r.y0 = top - 2
@@ -722,12 +797,8 @@ def _snapshot_figures(
     import json
 
     page = doc[page_num]
-    try:
-        table_boxes = [pymupdf.Rect(t.bbox) for t in page.find_tables().tables]
-    except Exception:
-        table_boxes = []
-    if table_regions:
-        table_boxes.extend(pymupdf.Rect(r) for r in table_regions)
+    detected = _table_boxes(page)
+    table_boxes = detected + [pymupdf.Rect(r) for r in table_regions or []]
     refs: list[str] = []
     final_regions: list = []
     pad = 3.0  # 快照外扩（pt）：实测 find_tables/绘图簇 bbox 会裁掉表格右缘
@@ -739,12 +810,18 @@ def _snapshot_figures(
             extra_regions=extra_regions,
             text_regions=text_regions,
             caption_regions=caption_regions,
+            table_boxes=detected,
         )
     ):
-        r = (r0 + (-pad, -pad, pad, pad)) & page.rect
+        # 三线表的表注可能紧贴底线，纵向只需容纳线宽。
+        bounded = any(abs(t.y0 - r0.y0) < 1 and abs(t.y1 - r0.y1) < 1
+                      and abs(t.width - r0.width) < 2 for t in detected)
+        vpad = .8 if bounded else pad
+        r = (r0 + (-pad, -vpad, pad, vpad)) & page.rect
         # 表头吸收：表格绘图簇从第一条横线开始，表头文本行悬在簇上方
         # （见 _absorb_header_lines docstring），并入区域统一截图+redact
-        _absorb_header_lines(page, r)
+        if not bounded:
+            _absorb_header_lines(page, r)
         kind = "figure"
         for tb in table_boxes:
             inter = r & tb
@@ -908,37 +985,17 @@ def _find_para_pos(md: str, cnorm: str) -> int | None:
     return None
 
 
-# ── 字号几何证据─────────────────────
-# VLM「OCR:」输出是平文本：无 # 标题层级、首页小字版权块与正文同权
-# （重翻验收实测：全篇零标题、ACM 权限声明混在作者信息里）。
-# 修法沿用 title_detect 哲学——回读 PDF 一手字号证据，类级通用。
-# 判定规则（4 版式语料标定：ACL 双栏/ACM 会议/NeurIPS/ACM 期刊）：
-# - 标题行 = 整行粗体（≥80% 字符在粗体 span）且字号 ≥ 正文字号且
-#   含 ≥2 个字母（剔纯数字表行）且非图表注（_FIG_CAPTION）。
-#   粗体是关键区分器：作者名比节标题更大但不粗、
-#   arXiv 侧章与 Abstract 同号但不粗——均被排除；
-# - 正文字号基准取**第 0 页众数**（出版模板全文恒定；逐页取会被
-#   参考文献页整页小字带偏， body 塌到 7pt）；
-# - 字号量化到 0.5pt 网格再比较（PDF span 有 ±0.2 渲染抖动，8.9/9.0/
-#   9.1 是同一名义字号，不量化会把众数和比例全搅乱）；
-# - 层级：节编号深度定级（"4"→##、"3.4"/"3.2.1"→###，学界通用约定）；
-#   无编号时页 0 最大粗体行（≥1.15×）= # 文档标题；非首页的本页最大
-#   粗体档 = ##（该页主标题档）；其余按字号档（≥1.45×→#，≥1.15×→##，
-#   否则 ###）；
-# - 页 0 抑制：只认文档标题/通用节名词汇（Abstract 等，跨论文稳定
-#   词汇非单篇特调）/编号节标题——作者行（粗体短行的整簇）被整类剔除；
-# - 首页小字印刷（≤0.85×正文且成块 ≥60 字符）= 出版商版权/权限声明
-#   （ACM/IEEE/Springer 惯例首页脚注字号；NeurIPS/arXiv 无此块则
-#   零候选零误伤）。
+# 正文字号按本页字符数加权，量化到半点以吸收字体度量误差。
+# 有编号或通用章节名称时，结合行距、字号和字重补全标题。
+# 无编号的普通行需要更强的版式证据，首页另行排除作者和机构。
+# 同栏且间距、字号一致的相邻行可以组成多行标题。
 _HEAD_TITLE_RATIO = 1.15   # 页 0 文档标题的最小粗体字号比
-_HEAD_L1_RATIO = 1.45     # 无编号时 # 档
 _HEAD_L2_RATIO = 1.15     # 无编号时 ## 档
 _SMALLPRINT_RATIO = 0.85  # 首页小字印刷判定
 _SMALLPRINT_MIN_CHARS = 60
 _SIZE_QUANT = 2.0         # 量化到 0.5pt 网格（round(size*2)/2）
-_BOLD_LINE_RATIO = 0.8    # 整行粗体的字符占比阈值
 _HEAD_MAX_LEN = 110       # 标题行长度上限（粗体问题条目/段首引导不提升）
-_NUM_DEPTH = re.compile(r"^(\d+(?:\.\d+)*)\s")
+_NUM_DEPTH = re.compile(r"^(\d{1,3}(?:\.\d+)*)(?:[.、]?\s+|[、.](?=[A-Z\u4e00-\u9fff])|(?=[\u4e00-\u9fff]))")
 
 # 通用节名词汇（跨论文稳定的结构性标签，从 processor 移入提取层）：
 # 页 0 作者抑制的白名单 + 文档标题提取的排除表共用
@@ -956,7 +1013,7 @@ _GENERIC_HEADINGS = {
 
 def _is_generic_heading_text(text: str) -> bool:
     """去编号/强调符后是否通用节名。"""
-    t = re.sub(r"^\d+(\.\d+)*\s+", "", text.replace("*", "").strip())
+    t = _NUM_DEPTH.sub("", text.replace("*", "").strip())
     return t.rstrip(":：").strip().lower() in _GENERIC_HEADINGS
 
 
@@ -964,60 +1021,33 @@ def _quant(size: float) -> float:
     return round(size * _SIZE_QUANT) / _SIZE_QUANT
 
 
-def _line_bold_ratio(spans: list) -> float:
-    """行的粗体字符占比（整行粗体才算标题候选，run-in 引导词只有局部粗体）。"""
-    total = bold = 0
-    for s in spans:
-        n = len(s.get("text", "").strip())
-        if n <= 0:
-            continue
-        total += n
-        if (s.get("flags", 0) & 16) or "bold" in (s.get("font") or "").lower():
-            bold += n
-    return bold / max(total, 1)
+def _section_level(text: str) -> int | None:
+    t = unicodedata.normalize("NFKC", text).strip()
+    if m := _NUM_DEPTH.match(t):
+        return min(6, 2 + m[1].count("."))
+    if m := re.match(r"^([A-Z](?:\.\d+)+)\.?\s+", t):
+        return min(6, 2 + m[1].count("."))
+    if (_is_generic_heading_text(t)
+            or re.match(r"^(?:[IVX]+\.|第[一二三四五六七八九十百\d]+[章节]|[一二三四五六七八九十]+、)", t)):
+        return 2
+    if re.match(r"^[A-Z]\.\s+[A-Z]", t):
+        return 3
+    return None
 
 
 def collect_font_evidence(
-    page, is_first_page: bool = False, body_size: float | None = None
+    page, is_first_page: bool = False, body_size: float | None = None, *, pdf_lines=None, gutter=None,
+    heading_groups=None,
 ) -> dict:
-    """收集页面的字号证据：正文字号、标题行（含层级）、首页小字印刷块。
-
-    body_size 传入文档级正文基准（第 0 页众数，逐页调用时由调用方算好
-    传入）；缺省时用本页众数（单页调用/测试用）。返回
-    {"body_size": float, "headings": [(norm, level)], "smallprint": [norm]}。"""
-    info = page.get_text("dict")
-    lines: list[dict] = []
-    for block in info.get("blocks", []):
-        if block.get("type") != 0:
-            continue
-        for line in block.get("lines", []):
-            dx, _dy = line.get("dir", (1, 0))
-            if abs(dx) < 0.9:
-                continue  # 竖排行剔除（arXiv 印章等）
-            spans = [
-                s
-                for s in line.get("spans", [])
-                if s.get("text", "").strip() and s.get("size", 0) > 0
-            ]
-            if not spans:
-                continue
-            text = " ".join(s["text"].strip() for s in spans).strip()
-            norm = _md_norm(text)
-            if not norm:
-                continue  # 纯符号行；短行（含编号片段 '4'）保留参与同行合并
-            lines.append(
-                {
-                    "text": text,
-                    "norm": norm,
-                    "size": _quant(max(s["size"] for s in spans)),
-                    "bold": _line_bold_ratio(spans) >= _BOLD_LINE_RATIO,
-                    "y0": line["bbox"][1],
-                    "x0": line["bbox"][0],
-                }
-            )
+    """标题与小字证据。若版面模型已经运行，仅用带编号或通用节名的强证据补漏。"""
+    rows = pdf_lines if pdf_lines is not None else page_lines(page)
+    lines = [
+        dict(line=l, text=l.text, norm=l.key, size=_quant(l.size), bold=l.bold,
+             y0=l.box.y0, x0=l.box.x0, x1=l.box.x1)
+        for l in rows
+    ]
     if not lines:
-        return {"body_size": 0.0, "headings": [], "smallprint": []}
-
+        return {"body_size": 0.0, "headings": [], "sections": [], "smallprint": []}
     if body_size is None:
         weight: dict[float, int] = {}
         for ln in lines:
@@ -1026,98 +1056,120 @@ def collect_font_evidence(
     else:
         body = _quant(body_size)
 
-    # 标题候选：整行粗体 + 字号 ≥ 正文 + 非图表注 + 长度克制
-    # （纯编号行 '4.1' 允许入选——它要和同行标题文本合并还原编号，
-    # 合并后仍纯数字的组再丢弃）
-    def _heading_line(ln: dict) -> bool:
-        return (
-            ln["bold"]
-            and ln["size"] >= body
-            and not _FIG_CAPTION.match(ln["text"])
-            and len(ln["text"]) <= _HEAD_MAX_LEN
-            # 标题不以句号结尾：句号收尾的粗体行是表内强调句/run-in 引导
-            # 词（"Datasets." / "LLMs when solving ..." 实测）；问号/叹号
-            # 标题（问题式节标题）不受影响
-            and not ln["text"].rstrip().endswith((".", "。"))
+    abstract = next((ln["y0"] for ln in lines if ln["norm"] in ("abstract", "摘要")), 0)
+    max_size = max(ln["size"] for ln in lines)
+
+    def title_start(ln):
+        # 部分内嵌字体没有粗体标记。只在首页上部、居中且显著大于正文时放宽字重。
+        if not is_first_page or page is None or ln["size"] < max(body*1.3, max_size-.5):
+            return False
+        width = page.cropbox.width
+        return (ln["y0"] < min(page.cropbox.height*.32, abstract or float("inf"))
+                and abs((ln["x1"] + ln["x0"])/2 - width/2) < width*.10
+                and ln["x1"] - ln["x0"] >= width*.28
+                and len(ln["norm"]) >= 8 and "@" not in ln["text"])
+
+    starts = [ln for ln in lines if title_start(ln)]
+
+    def prominent_title(ln):
+        # 短续行可能小写起首，单独看不足以判断。须与大标题在同一个 PDF 文本块中。
+        return any(ln is first or (
+            ln["line"].block == first["line"].block
+            and ln["size"] == first["size"] and ln["bold"] == first["bold"]
+            and abs(ln["x0"] + ln["x1"] - first["x0"] - first["x1"]) <= 2*ln["size"]
+            and .55*ln["size"] < ln["y0"] - first["y0"] <= 1.75*ln["size"]
+        ) for first in starts)
+
+    def spaced_heading(ln):
+        # 少数出版模板只留段前/段后空白，标题与正文用同一字体。
+        # 同号无粗体时要求通用节名或多级编号，排除条目、单词和长句。
+        t = ln["text"]
+        if len(t) > 70 or not (_is_generic_heading_text(t) or re.match(
+            r"^(?:\d{1,3}(?:\.\d+)+\s+[A-Z\u4e00-\u9fff]|第[一二三四五六七八九十百\d]+[章节])", t
+        )):
+            return False
+        return not any(
+            other is not ln and abs(other["y0"] - ln["y0"]) < 1.55 * body
+            and min(ln["x1"], other["x1"]) > max(ln["x0"], other["x0"])
+            for other in lines
         )
 
-    cands = sorted(
-        (ln for ln in lines if _heading_line(ln)),
-        key=lambda ln: (ln["y0"], ln["x0"]),
-    )
-    # 排版惯例：标题首字符必为大写/数字/CJK——小写开头的粗体行是
-    # 表格单元格/正文片段（表行实测）。纯数字行（编号片段）
-    # 允许进入下一步与同行标题文本合并。
-    cands = [
-        ln
-        for ln in cands
-        if (
-            ln["text"][0].isupper()
-            or ln["text"][0].isdigit()
-            or "\u4e00" <= ln["text"][0] <= "\u9fff"
-        )
-    ]
-    # 同行合并（编号与标题文本常被 span 拆成两段：'4' + 'Experiments'）
-    rows: list[list[dict]] = []
-    for ln in cands:
-        if rows and abs(ln["y0"] - rows[-1][-1]["y0"]) <= 2.0:
-            rows[-1].append(ln)
-            continue
-        rows.append([ln])
-    # 表列头剔除：同一行 ≥3 个并排粗体组 = 表格列头（真实标题不会
-    # 同行并排三个；双栏页左右各一标题只有 2 个，不受影响）
-    rows = [r for r in rows if len(r) < 3]
-    # 换行合并（两行标题）：下组不以编号开头才并（否则是下一个标题）
-    merged: list[list[dict]] = []
-    for r in rows:
-        head = sorted(r, key=lambda ln: ln["x0"])
-        if merged:
-            prev = merged[-1][-1]
-            nxt_starts_num = bool(_NUM_DEPTH.match(head[0]["text"]) or re.match(r"^\d+(\.\d+)*$", head[0]["text"]))
-            if (
-                abs(head[0]["size"] - prev["size"]) <= 0.5
-                and 0 < head[0]["y0"] - prev["y0"] <= 1.8 * max(head[0]["size"], prev["size"])
-                and not nxt_starts_num
-            ):
-                merged[-1].extend(head)
-                continue
-        merged.append(head)
-    max_bold_size = max((g[0]["size"] for g in merged), default=0.0)
-    # 合并后仍纯数字/符号的组（孤立编号行，没找到同行标题文本）丢弃
-    merged = [
-        g
-        for g in merged
-        if len(re.sub(r"[^a-zA-Z\u4e00-\u9fff]", "", " ".join(ln["text"] for ln in g))) >= 2
-    ]
-    headings = []
-    for group in merged:
-        size = max(ln["size"] for ln in group)
-        text = " ".join(ln["text"] for ln in group).strip()
-        norm = _md_norm(text)
-        if len(norm) < 4:
-            continue
-        m = _NUM_DEPTH.match(text)
-        if m:  # 编号深度定级（学界通用约定）
-            level = 2 if m.group(1).count(".") == 0 else 3
-        elif is_first_page and size >= body * _HEAD_TITLE_RATIO and size >= max_bold_size - 0.5:
-            level = 1  # 页 0 最大粗体行 = 文档标题
-        elif not is_first_page and size >= max_bold_size - 0.5:
-            level = 2  # 非首页的本页主标题档（如 ACL 的节标题 1.09×）
-        elif size >= body * _HEAD_L1_RATIO:
-            level = 1
-        elif size >= body * _HEAD_L2_RATIO:
-            level = 2
-        else:
-            level = 3
-        # 页 0 抑制：除文档标题/通用节名/编号节外，粗体短行整类是作者信息
-        if (
-            is_first_page
-            and level != 1
-            and not _NUM_DEPTH.match(text)
-            and not _is_generic_heading_text(text)
+    def candidate(ln):
+        t = ln["text"]
+        section = _section_level(t)
+        if is_first_page and section and (
+            ln["y0"] < abstract - body or re.match(r"^[A-Z]\.\s", t)
         ):
+            return False  # 摘要上方的编号单位、姓名缩写
+        if is_first_page and not ln["bold"] and re.search(
+            r"\b(?:university|department|school|institute|laborator(?:y|ies))\b|大学|学院|研究所", t, re.I
+        ):
+            return False
+        if ln["bold"] and any(
+            not other["bold"] and len(other["norm"]) >= 4 and abs(other["y0"] - ln["y0"]) < 2
+            and not (gutter is not None and ln["x1"] <= gutter <= other["x0"])
+            and 0 <= other["x0"] - ln["x1"] < 2.5 * body for other in lines
+        ):
+            return False  # 同栏同基线紧跟普通文字，即使是常见节名，也可能是段首引导词。
+        return (
+            ln["size"] >= body
+            and (ln["bold"] or prominent_title(ln)
+                 or (section and (ln["size"] >= body * 1.08 or spaced_heading(ln))))
+            and not _FIG_CAPTION.match(t)
+            and len(t) <= _HEAD_MAX_LEN
+            and not t.endswith((".", "。", ";", "；", ",", "，"))
+            and (t[0].isupper() or t[0].isdigit() or "\u4e00" <= t[0] <= "\u9fff"
+                 or prominent_title(ln))
+            and len(re.findall(r"[^\W\d_]", t)) >= 2
+        )
+
+    # 同一行的并排文本独立判定，不能将两栏标题相连。三个以上通常是表头。
+    rows_by_y: list[list[dict]] = []
+    for ln in lines:
+        if candidate(ln):
+            if not rows_by_y or ln["y0"] - rows_by_y[-1][0]["y0"] > 2:
+                rows_by_y.append([])
+            rows_by_y[-1].append(ln)
+    merged: list[list[dict]] = []
+    for row in rows_by_y:
+        if len(row) >= 3:
             continue
-        headings.append((norm, level))
+        for ln in row:
+            generic = _is_generic_heading_text(ln["text"]) and not _NUM_DEPTH.match(ln["text"])
+            if not _section_level(ln["text"]) or generic:
+                group = next((g for g in reversed(merged)
+                              if min(g[-1]["x1"], ln["x1"]) > max(g[-1]["x0"], ln["x0"])), None)
+                prev = group[-1] if group else None
+                # 仅同栏、字号一致、上下紧邻的续行才属于多行标题。
+                if (prev and not _is_generic_heading_text(prev["text"])
+                        and (not generic or (_section_level(prev["text"])
+                             and .65*ln["size"] <= ln["x0"] - prev["x0"] <= 5*ln["size"]))
+                        and abs(ln["size"] - prev["size"]) <= .5
+                        and .55 < (ln["y0"] - prev["y0"]) / ln["size"] <= 1.75):
+                    group.append(ln)
+                    continue
+            merged.append([ln])
+    largest = max((group[0]["size"] for group in merged), default=0)
+    headings, sections = [], []
+    for group in merged:
+        size = group[0]["size"]
+        text = " ".join(ln["text"] for ln in group)
+        key = _md_norm(text)
+        level = _section_level(text)
+        if level is not None:
+            sections.append((key, level))
+        elif is_first_page:
+            if size < body * _HEAD_TITLE_RATIO or size < largest - .5:
+                continue  # 抑制首页作者和机构
+            level = 1
+        else:
+            if len(key) < 4 or size < body * 1.05:
+                continue  # 正文同号的表内强调、短标签
+            level = 2 if size >= largest - .5 or size >= body * _HEAD_L2_RATIO else 3
+        headings.append((key, level))
+        if heading_groups is not None:
+            # 提供原行以便精读目录精确定位，避免重名章节反向匹配到错误位置。
+            heading_groups.append((level, [ln["line"] for ln in group]))
 
     # 首页小字印刷块：版权/权限声明区（合并相邻小字行为块）
     smallprint: list[str] = []
@@ -1138,49 +1190,124 @@ def collect_font_evidence(
             norm = _md_norm(" ".join(ln["text"] for ln in blk))
             if len(norm) >= _SMALLPRINT_MIN_CHARS:
                 smallprint.append(norm)
-    return {"body_size": body, "headings": headings, "smallprint": smallprint}
+    return {"body_size": body, "headings": headings, "sections": sections, "smallprint": smallprint}
+
+
+def _outline_sections(page, lines):
+    """对齐本页的 PDF 书签，可跨紧邻的同栏行。歧义或缺字时不补造标题。"""
+    try:
+        entries = [entry for entry in page.parent.get_toc() if entry[2] == page.number + 1]
+    except Exception:
+        return {}
+    if not entries:
+        return {}
+
+    def forms(text):
+        text = unicodedata.normalize("NFKC", text.strip())
+        plain = _NUM_DEPTH.sub("", text)
+        plain = re.sub(r"^(?:[A-Z](?:\.\d+)*|[IVXLCDM]+)\.?\s+", "", plain)
+        return {_md_norm(text), _md_norm(plain)} - {""}
+
+    # 书签有时省略章号。匹配时可忽略编号，输出仍保留页内原文。
+    candidates = []
+    for i, first in enumerate(lines):
+        text, prev = first.text, first
+        candidates.append((_md_norm(text), forms(text)))
+        count = 1
+        for ln in lines[i+1:]:
+            step = (ln.box.y0 - prev.box.y0) / prev.size
+            if step > 1.85 or count == 3:
+                break
+            if step < .55 or min(prev.box.x1, ln.box.x1) <= max(prev.box.x0, ln.box.x0):
+                continue
+            if abs(ln.size - first.size) > 1 or ln.bold != first.bold:
+                break
+            text += " " + ln.text
+            candidates.append((_md_norm(text), forms(text)))
+            prev = ln
+            count += 1
+    found = {}
+    for depth, title, _ in entries:
+        synonyms = forms(title)
+        matches = [key for key, variants in candidates if variants & synonyms]
+        if len(matches) == 1:
+            found[matches[0]] = min(6, max(2, depth + 1))
+    return found
+
+
+def structure_lines(page, lines):
+    """有相邻图注的大图框不参与标题和栏沟推断。保留原行给正文、查找和快照定位。"""
+    captions = [l for l in lines if _FIG_CAPTION_LINE.match(l.text)]
+    if not captions:
+        return lines
+    try:
+        log = page.get_bboxlog()
+    except (RuntimeError, ValueError, AttributeError):
+        return lines
+    bounds = page.rect * page.derotation_matrix
+    area = bounds.get_area()
+    frames = []
+    for kind, box in log:
+        if kind not in {"fill-image", "fill-path", "stroke-path"}:
+            continue
+        r = pymupdf.Rect(box)
+        if not .025 * area < r.get_area() < .8 * area:
+            continue
+        # 绘制指令可能被裁切蒙版截断。越界底图不能作为跨栏排除正文的证据。
+        if (r & bounds).get_area() < .96 * r.get_area():
+            continue
+        if any(r.x0 <= (c.box.x0+c.box.x1)/2 <= r.x1
+               and -.3*c.size <= max(r.y0-c.box.y1, c.box.y0-r.y1) <= 2.5*c.size
+               for c in captions):
+            frames.append(r)
+    if not frames:
+        return lines
+    return [l for l in lines if not any(
+        r.contains((l.box.tl+l.box.br)*.5) for r in frames
+    )]
+
+
+def page_evidence(page, is_first_page, exclude=()) -> tuple:
+    """证据采集对扫描页和异常字体可降级，不能阻断整页提取。"""
+    try:
+        lines = page_lines(page, exclude)
+        body = structure_lines(page, lines)
+        gutter = column_gutter(body, page.cropbox.width)
+        fonts = collect_font_evidence(page, is_first_page, pdf_lines=body, gutter=gutter)
+        outline = _outline_sections(page, lines)
+        if outline:
+            # 书签第一级通常是章，文档题名单独保留一级标题。
+            for key, level in fonts["headings"]:
+                if level == 1:
+                    outline.pop(key, None)
+            fonts["headings"] = list((dict(fonts["headings"]) | outline).items())
+            fonts["sections"] = list((dict(fonts["sections"]) | outline).items())
+        return lines, gutter, fonts
+    except Exception as exc:
+        print(f"[reflow] 行坐标不可用，保留块级识别结果: {exc}")
+        return [], None, {}
 
 
 def apply_font_evidence(md: str, evidence: dict) -> str:
-    """把字号证据套到 VLM 平文本输出上（幂等，纯函数）：
-
-    - 命中标题行（归一化前缀互含 + 段落足够短防误提升正文）→ 加 #/##/###；
-    - 命中首页小字印刷块 → 整段剔除（版权/权限声明不翻译不展示）。"""
-    headings = evidence.get("headings") or []
+    """只提升与标题完整匹配的段落，保留代码、公式和图片。"""
+    headings = dict(evidence.get("headings") or [])
     smallprint = evidence.get("smallprint") or []
     if not headings and not smallprint:
         return md
-    parts = re.split(r"(\n\s*\n)", md)
-    out: list[str] = []
-    for para in parts:
-        if re.fullmatch(r"\n\s*\n", para or ""):
-            out.append(para)
+    out = []
+    for block in markdown_blocks(md):
+        if FENCE.match(block) or block.startswith(("!", "#")):
+            out.append(block)
             continue
-        body = (para or "").strip()
-        if not body:
-            out.append(para)
-            continue
-        norm = _md_norm(body)
-        if norm and any(
-            norm.startswith(s[:24]) or s.startswith(norm[:24]) for s in smallprint
+        key = _md_norm(block)
+        if len(key) >= 20 and any(
+            key.startswith(s[:24]) or s.startswith(key[:24]) for s in smallprint
         ):
-            out.append("")  # 小字印刷块剔除（保留分隔符占位，join 前过滤）
             continue
-        if not body.startswith("#"):
-            for hnorm, level in headings:
-                if not hnorm:
-                    continue
-                # 双向前缀匹配 + 长度约束：段落要么是标题的前缀（更短），
-                # 要么只比标题长极少（防「以标题词开头的长正文段」误提升）
-                if hnorm.startswith(norm[:24]) or (
-                    norm.startswith(hnorm[:24]) and len(norm) <= len(hnorm) + 20
-                ):
-                    body = "#" * level + " " + body
-                    break
-        out.append(body)
-    md = "".join(out)
-    # 剔除段留下的空段收敛（三个以上连续换行压回两个）
-    return re.sub(r"\n{3,}", "\n\n", md).strip()
+        if key and key in headings:
+            block = "#" * headings[key] + " " + block
+        out.append(block)
+    return "\n\n".join(out)
 
 
 def _normalize_image_refs(md: str, image_dir: str) -> str:
@@ -1227,6 +1354,69 @@ def _strip_broken_links(page) -> None:
         pass  # 仍失败则交给上层异常处理
 
 
+def _column_retry(doc, pno, md, lines, gutter, regions):
+    """提取器在双栏之间来回跳时，尝试沿原页空白分别读取两栏。
+
+    只接受整页可垂直切开、每栏有独立正文证据且原有正文均保留的结果。
+    跨栏图注、标题及文字位置不明时不裁切。
+    """
+    if gutter is None or not lines or not regions or not md:
+        return md
+    left = [line for line in lines if line.box.x1 <= gutter]
+    right = [line for line in lines if line.box.x0 >= gutter]
+    if len(left) + len(right) != len(lines) or min(len(left), len(right)) < 3:
+        return md
+    a, b = max(line.box.x1 for line in left), min(line.box.x0 for line in right)
+    if b - a < 3:
+        return md
+    original = _md_norm(md)
+
+    def anchors(group):
+        return {line.key: original.find(line.key) for line in group if line.region_role == "text"
+                and len(line.key) >= 20 and original.count(line.key) == 1}
+
+    lhs, rhs = anchors(left), anchors(right)
+    if (min(len(lhs), len(rhs)) < 3 or lhs.keys() & rhs.keys()
+            or max(lhs.values()) < min(rhs.values())):
+        return md
+    page = doc[pno]
+    split = (a + b) / 2
+    top, bottom = 0, page.rect.height
+    y0, y1 = min(line.box.y0 for line in lines), max(line.box.y1 for line in lines)
+    for region in regions:
+        if len(region.get("bbox") or []) != 4:
+            return md
+        box = pymupdf.Rect(region["bbox"])
+        if region.get("label") == "abandon" and box.y1 < y0:
+            top = max(top, (box.y1 + y0) / 2)
+        elif region.get("label") == "abandon" and box.y0 > y1:
+            bottom = min(bottom, (box.y0 + y1) / 2)
+        elif box.x0 < split < box.x1:
+            return md
+    # 邻接的符号、孤立标点可能不在证据行中，仍不可横切。
+    words = [word for word in page.get_text("words") if top <= (word[1] + word[3]) / 2 <= bottom]
+    if any(word[0] < split < word[2] for word in words):
+        return md
+    parts = []
+    for x0, x1, keys in ((0, split, lhs), (split, page.rect.width, rhs)):
+        margins = (x0, top, page.rect.width - x1, page.rect.height - bottom)
+        try:
+            rows = pymupdf4llm.to_markdown(doc, page_chunks=True, pages=[pno], margins=margins)
+        except (RuntimeError, ValueError, IndexError, TypeError):
+            return md
+        text = (rows[0].get("text") or "").strip() if rows else ""
+        key = _md_norm(text)
+        if any(key.count(k) != 1 for k in keys):
+            return md
+        parts.append(text)
+    candidate = "\n\n".join(parts)
+    # 裁剪可能漏掉没有长行锚点的短句。逐字核对原页和原提取结果共有的字母、数字。
+    expected = Counter(_md_norm("".join(word[4] for word in words))) & Counter(original)
+    if expected - Counter(_md_norm(candidate)):
+        return md
+    return candidate
+
+
 def extract_page_md(
     doc,
     file_path: str,
@@ -1234,6 +1424,7 @@ def extract_page_md(
     image_dir: str | None,
     refs: list[str],
     snap_regions: list,
+    *, structure: dict | None = None,
 ) -> str:
     """单页文本层提取（pymupdf4llm + 全部清洗/插图锚定/列序链）。
 
@@ -1243,17 +1434,61 @@ def extract_page_md(
     才自洽。返回 markdown（可能为空，页有效性判定归调用方）。"""
     # 1) 提取文本：有图表区域的页在 redact 副本上提取
     page = doc[pno]
+    # 提取器会实际旋转文字内容。按 PDF 原坐标处理临时文档，保留水平行和右侧页边界。
+    if page.rotation:
+        page.set_rotation(0)
     # 链接注解损坏的页先剥离（否则 pymupdf4llm 的 get_links 崩，见
     # _strip_broken_links；正文不受影响，只丢超链接）
     _strip_broken_links(page)
     regions = snap_regions if refs else []
     inner = _figure_inner_text_rects(page, regions) if regions else []
-    raw_blocks: list = []
-    if inner and refs:
+    equations = []
+    if structure:
+        lines, gutter, fonts = structure["lines"], structure["gutter"], structure["fonts"]
+        equations = snapshot_equations(
+            page, structure.get("layout_regions", []), regions, gutter, image_dir, _FIG_SCALE,
+        )
+        if equations:
+            structure["equations"] = equations
+            # 擦除多个公式会打散底层内容流，让 Markdown 提取器重复输出
+            # 上下标，并把右栏片段混入左栏。完整的双栏区域可直接读原页。
+            if not refs and not regions:
+                try:
+                    ordered = ordered_math_blocks(
+                        page, structure.get("layout_regions", []), gutter,
+                        equations, dict(fonts.get("headings", [])),
+                    )
+                except Exception as exc:
+                    print(f"[formula] p{pno + 1} 版面区域核对失败，沿用常规提取: {exc}")
+                    ordered = []
+                if ordered:
+                    structure["math_blocks"] = ordered
+                    return "\n\n".join(text for _, text in ordered)
+            inner.extend(eq.box for eq in equations)
+            lines = [l for l in lines if not any(eq.box.contains((l.box.tl + l.box.br) / 2)
+                                                 for eq in equations)]
+    else:
+        lines, gutter, fonts = page_evidence(page, pno == 0, inner)
+    # redact 会把原本连续的上下标拆成多个块，出现次数须在原始文字层核对。
+    source_blocks = page.get_text("blocks")
+    raw_blocks = source_blocks
+
+    def read_text(document):
+        chunks = pymupdf4llm.to_markdown(document, page_chunks=True, pages=[pno])
+        text = (chunks[0].get("text") or "").strip() if chunks else ""
+        if not refs and structure:
+            return _column_retry(document, pno, text, lines, gutter, structure.get("layout_regions"))
+        return text
+
+    if inner:
         with pymupdf.open(file_path) as doc2:
             page2 = doc2[pno]
+            if page2.rotation:
+                page2.set_rotation(0)
             for r in inner:
-                page2.add_redact_annot(r)
+                # 遮罩与字形只要相交就会删除字符，避免擦掉贴近表格的表注。
+                inset = min(1.5, r.height * .12)
+                page2.add_redact_annot(r + (0, inset, 0, -inset))
             try:
                 page2.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
             except TypeError:
@@ -1261,26 +1496,25 @@ def extract_page_md(
             # redaction 副作用可能留下悬空链接项（见 _strip_broken_links），
             # 必须在 apply_redactions 之后、to_markdown 之前剥
             _strip_broken_links(page2)
-            chunks = pymupdf4llm.to_markdown(doc2, page_chunks=True, pages=[pno])
+            md = read_text(doc2)
             # 阅读顺序重排的坐标基准必须与提取源一致（redact 后的
             # 副本），且必须在 doc2 存活期内取块（close 后 page 失效）
             raw_blocks = page2.get_text("blocks")
         print(f"[figure] p{pno + 1}: redact 图内文本块 {len(inner)} 个")
     else:
-        chunks = pymupdf4llm.to_markdown(doc, page_chunks=True, pages=[pno])
-        raw_blocks = page.get_text("blocks")
-    c = chunks[0] if chunks else {}
-    md = (c.get("text") or "").strip()
-    if not md:
+        md = read_text(doc)
+    if not md and not (refs or equations):
         return ""
     md = _clean_html(md)
     # 斜体误判上标还原（ⁱⁿⁱtⁱal/ⁿode/post⁻processⁱⁿg）
     md = _fix_italic_superscripts(md)
+    md = clean_text_fragments(md, source_blocks, lines)
     # 伪标题降级：大字号强调句被误判成标题会巨字渲染+翻译劣化。
     # 页 0 首个标题是论文标题的位置证据，豁免长标题降级
     md = _demote_sentence_headings(md, protect_first=(pno == 0))
     # 跨栏粘连段拆分：单位行+行中 Abstract 标题+右栏片段合成一段
-    md = _split_glued_columns(md)
+    if gutter is None:
+        md = _split_glued_columns(md, dict(fonts.get("headings", [])), lines)
     if image_dir:
         md = _normalize_image_refs(md, image_dir)
         # 先锚定插图（此时 markdown 仍是页面 y 带顺序），再列重排。
@@ -1288,8 +1522,10 @@ def extract_page_md(
         # 序号配对在双栏页上会把图配错 caption
         md = _insert_figures(md, refs, snap_regions=snap_regions, raw_blocks=raw_blocks)
     # 列重排：图片引用段跟随其 caption 同进同退
-    md = _column_reading_order(raw_blocks, md)
-    return md
+    md = repair_page(md, lines, gutter, dict(fonts.get("headings", [])), equations=equations)
+    if gutter is None and not any(l.region_order is not None for l in lines):
+        md = _column_reading_order(raw_blocks, md)
+    return promote_titles(md, [(key, "", level) for key, level in fonts.get("sections", [])])
 
 
 def extract_pages(

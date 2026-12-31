@@ -1,7 +1,5 @@
-import { useState } from "react";
-import { usePdfStore } from "../../stores/pdfStore";
-import { useConfigStore } from "../../stores/configStore";
-import { translateBlock } from "../../lib/bridge";
+import { useContext, useState } from "react";
+import { ReaderAccessContext, translationTarget } from "../../lib/readerVersion";
 import type { TextBlock } from "../../types";
 
 /**
@@ -13,27 +11,18 @@ import type { TextBlock } from "../../types";
  */
 export default function BlockTranslateButton({ block }: { block: TextBlock }) {
   const [state, setState] = useState<"idle" | "busy" | "err">("idle");
-  const isLoading = usePdfStore((s) => s.isLoading);
-  const updateBlockTranslated = usePdfStore((s) => s.updateBlockTranslated);
-  const config = useConfigStore((s) => s.config);
-  const sourceLang = config?.translate.source_language || "zh";
-  const targetLang = config?.translate.target_language || "en";
+  const { translationIssue } = useContext(ReaderAccessContext);
+  const [detail, setDetail] = useState("");
+  if (block.keep_original) return null;
 
   const onClick = async () => {
+    if (translationIssue || state === "busy") return;
     setState("busy");
     try {
-      const translated = await translateBlock(
-        block.original,
-        sourceLang,
-        targetLang,
-      );
-      if (translated.trim()) {
-        updateBlockTranslated(block.page, block.block_id, translated);
-        setState("idle");
-      } else {
-        setState("err"); // 空译文：保持可重试
-      }
+      await translationTarget().submit(block);
+      setState("idle");
     } catch (e) {
+      setDetail(String(e));
       console.error("单块翻译失败:", e);
       setState("err");
     }
@@ -47,14 +36,12 @@ export default function BlockTranslateButton({ block }: { block: TextBlock }) {
         : block.translated
           ? "重译"
           : "译";
-  const disabled = isLoading || state === "busy";
-  const title = isLoading
-    ? "全文翻译进行中，请稍后再试"
-    : state === "err"
-      ? "翻译失败：请检查 API Key 配置或网络后重试"
+  const disabled = !!translationIssue || state === "busy";
+  const title = translationIssue || (state === "err"
+      ? detail || "翻译失败，请重试"
       : block.translated
         ? "重新翻译此段"
-        : "翻译此段";
+        : "翻译此段");
 
   return (
     <button

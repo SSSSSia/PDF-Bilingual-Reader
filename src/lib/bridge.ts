@@ -8,12 +8,14 @@
  * 设计约定：
  * - 所有函数对调用方返回**与 Tauri 命令一致的形态**（如 run_pipeline 返回 JSON 字符串），
  * 这样上层调用方（translationManager / configStore 等）无需感知运行环境。
- * - 仅在「非 Tauri 环境」走 HTTP，且只连本地后端，不触碰任何外部 API。
+ * - 共享阅读与文献库接口在两种环境均走本地 HTTP，外部服务只由后端调用。
  * - 是否 Tauri 以 `__TAURI_INTERNALS__` 是否存在判定。
  */
 import { invoke, convertFileSrc as tauriConvertFileSrc } from "@tauri-apps/api/core";
-import { open as tauriOpen } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { DocMeta, FolderMeta, LibraryData, OpenDocResult } from "../types";
+import type { LocalData } from "./usage";
+import type { PdfSource } from "./importQueue";
 
 const API_BASE = "http://localhost:8000";
 
@@ -42,9 +44,48 @@ async function apiFetch(url: string, init?: RequestInit): Promise<unknown> {
     } catch {
       /* 非 JSON 响应，保留状态码 */
     }
-    throw new Error(`后端请求失败: ${detail}`);
+    throw Object.assign(new Error(`后端请求失败: ${detail}`), { status: r.status });
   }
   return r.json();
+}
+
+export function getLocalData() {
+  return apiFetch(`${API_BASE}/api/local-data`) as Promise<LocalData>;
+}
+
+/** 本机入库只经这一个请求，文件流不经通用上传/翻译暂存区。 */
+export function importLocalPdf(source: PdfSource, folderId?: string) {
+  const body = new FormData();
+  if ("file" in source) body.set("file", source.file);
+  else body.set("file_path", source.path);
+  if (folderId) body.set("folder_id", folderId);
+  return apiFetch(`${API_BASE}/api/library/local`, { method: "POST", body }) as Promise<{
+    doc: DocMeta;
+    existing: boolean;
+  }>;
+}
+
+export type LibraryAction = "backup" | "restore" | "cleanup";
+
+export async function manageLibrary(action: LibraryAction, isBusy: () => boolean) {
+  if (!isTauri()) throw new Error("请在桌面端操作文献库");
+  const filters = [{ name: "文献库备份", extensions: ["zip"] }];
+  let archive: string | null = null;
+  let destination: string | null = null;
+  if (action === "backup") {
+    archive = await saveDialog({ title: "将文献库备份到新文件", filters,
+      defaultPath: `文献库-${new Date().toISOString().slice(0, 10)}.zip` });
+    if (!archive) return null;
+  } else if (action === "restore") {
+    archive = await openDialog({ title: "选择文献库备份", multiple: false, filters });
+    if (!archive) return null;
+    destination = await openDialog({ title: "选择用于恢复的空文件夹", directory: true, multiple: false });
+    if (!destination) return null;
+  }
+  const [jobs, exports] = await Promise.all([listRunningTranslations(), listRunningExports()]);
+  if (jobs.length || exports.length || isBusy()) throw new Error("请等当前导入和翻译任务完成后再试");
+  const result = await invoke<string>("library_maintenance", { action, archive, destination });
+  return [result, destination || archive].filter(Boolean).join("\n");
 }
 
 /**
@@ -70,7 +111,8 @@ export async function translateBlock(
   original: string,
   sourceLang: string,
   targetLang: string,
-): Promise<string> {
+  version?: { doc_id: string; version_id: string; page: number; block_id: number },
+): Promise<string | null> {
   const data = (await apiFetch(`${API_BASE}/api/block/translate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -78,9 +120,10 @@ export async function translateBlock(
       original,
       source_lang: sourceLang,
       target_lang: targetLang,
+      ...version,
     }),
-  })) as { translated: string };
-  return data.translated;
+  })) as { translated: string; keep_original?: boolean };
+  return data.keep_original ? null : data.translated;
 }
 
 /**
@@ -174,12 +217,169 @@ export function logFrontend(level: "info" | "error", message: string): void {
  * 重开已翻译文档：按 doc_id 让后端从缓存重建会话，
  * 零翻译 API 调用、秒开。源文件缺失时 file_exists=false（原版模式禁用）。
  */
-export async function openDoc(docId: string): Promise<OpenDocResult> {
+export async function openDoc(docId: string, versionId?: string): Promise<OpenDocResult> {
   return apiFetch(`${API_BASE}/api/docs/open`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ doc_id: docId }),
+    body: JSON.stringify({ doc_id: docId, version_id: versionId }),
   }) as Promise<OpenDocResult>;
+}
+
+export interface StudyJoin {
+  page: number;
+  index: number;
+  left: string;
+  right: string;
+  text: string;
+  match_id?: number;
+  translation?: string;
+  translation_source?: "selection" | "version";
+}
+
+export type PageBox = [number, number, number, number];
+export type SourceLine = {text: string; boxes: PageBox[]};
+
+export interface ReflowPreview {
+  page: number;
+  page_count: number;
+  image: string;
+  lines?: SourceLine[];
+  columns: number;
+  layout: "ordered" | "text";
+  join?: StudyJoin;
+  blocks: Array<{
+    text: string;
+    level: number;
+    figure: boolean;
+    extracted?: string;
+    boxes: [number, number, number, number][];
+    ambiguous?: boolean;
+    match_id?: number;
+    translation?: string;
+    translation_source?: "selection" | "version";
+  }>;
+}
+
+export function previewReflow(docId: string, page: number, signal: AbortSignal,
+                              options?: {study: true; versionId?: string; joinWith?: number}) {
+  const query = new URLSearchParams({page: String(page)});
+  if (options?.study) {
+    query.set("study", "1");
+    query.set("selectable", "1");
+    if (options.versionId) query.set("version_id", options.versionId);
+    if (options.joinWith != null) query.set("join_with", String(options.joinWith));
+  }
+  return apiFetch(`${API_BASE}/api/docs/${encodeURIComponent(docId)}/reflow-preview?${query}`,
+    { signal, cache: "no-store" }) as Promise<ReflowPreview>;
+}
+
+export type StudyNavMode = "outline" | "headings" | "search";
+export type StudyCursor = { page: number; offset: number };
+export type StudyEntry = {
+  page: number;
+  level: number;
+  text: string;
+  boxes: ReflowPreview["blocks"][number]["boxes"];
+  before?: string;
+  after?: string;
+  note?: Note;
+};
+export type StudyResults = {
+  kind: "bookmarks" | "headings" | "search";
+  page_count: number;
+  entries: StudyEntry[];
+  empty_pages: number;
+  failed_pages: number;
+  next: StudyCursor | null;
+};
+
+export function studyNavigation(docId: string, mode: StudyNavMode, query: string,
+                                cursor: StudyCursor, signal: AbortSignal) {
+  return apiFetch(`${API_BASE}/api/docs/${encodeURIComponent(docId)}/study-navigation`, {
+    method: "POST", cache: "no-store", signal,
+    headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({mode, query, ...cursor}),
+  }) as Promise<StudyResults>;
+}
+
+export interface LibraryHit {
+  doc_id: string;
+  page: number;
+  snippet: string;
+  block_id: number;
+}
+
+export type NotePart = {
+  page: number; quote: string; boxes: PageBox[];
+  index?: number; blockId?: number; start?: number; before?: string; after?: string;
+};
+export type Note = {
+  id: string; page: number; blockId?: number; quote: string; text: string;
+  color: "yellow" | "green" | "blue" | "pink";
+  start?: number | null;
+  end?: number | null;
+  side?: "original" | "translated" | "pdf" | null;
+  parts?: NotePart[];
+};
+
+export function translateSelection(text: string) {
+  return apiFetch(API_BASE + "/api/reader/translate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+  }) as Promise<{ translated: string; cached: boolean }>;
+}
+
+export type Notebook = { revision: number; notes: Note[] };
+
+export async function notebook(docId: string, data?: Notebook): Promise<Notebook> {
+  const url = API_BASE + "/api/notes/" + encodeURIComponent(docId);
+  return apiFetch(url, data ? {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  } : undefined) as Promise<Notebook>;
+}
+
+/** 只向本机提交文献和笔记版本，桌面版直接把响应流写到新的目标文件。 */
+export async function saveAnnotatedPdf(docId:string, revision:number, title:string) {
+  const stem = title.replace(/\.pdf$/i,"").replace(/[<>:"/\\|?*\x00-\x1f]/g,"_").slice(0,110)
+    .replace(/[\ud800-\udbff]$/,"").trim() || "文献";
+  const filename=stem+"-阅读批注.pdf";
+  if (isTauri()) {
+    const path=await saveDialog({title:"另存带批注的 PDF 副本",defaultPath:filename,
+      filters:[{name:"PDF",extensions:["pdf"]}]});
+    if (!path) return;
+    return await invoke<[number,number]>("export_noted_pdf",{doc_id:docId,revision,path});
+  }
+  const response=await fetch(API_BASE+"/api/notes/"+encodeURIComponent(docId)+"/pdf",{
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({revision}),
+  });
+  if (!response.ok) {
+    const body=await response.json().catch(()=>({}));
+    throw new Error(body.detail || "无法生成 PDF 副本");
+  }
+  const blob=await response.blob();
+  if (!blob.size || blob.type!=="application/pdf") throw new Error("没有收到 PDF 副本，请重试");
+  const url=URL.createObjectURL(blob), link=document.createElement("a");
+  link.href=url;
+  link.download=filename;
+  link.click();
+  window.setTimeout(()=>URL.revokeObjectURL(url),30000);
+  return [Number(response.headers.get("X-Note-Highlights")),Number(response.headers.get("X-Note-Comments"))];
+}
+
+export async function askPaper(question: string, excerpts: { page: number; block_id: number; text: string }[]) {
+  return apiFetch(API_BASE + "/api/reader/ask", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question, excerpts }),
+  }) as Promise<{ answer: string; references: number[] }>;
+}
+
+export async function searchLibrary(query: string, signal?: AbortSignal): Promise<LibraryHit[]> {
+  return apiFetch(`${API_BASE}/api/docs/search`, {
+    method: "POST", signal,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query }),
+  }) as Promise<LibraryHit[]>;
 }
 
 /**
@@ -241,6 +441,7 @@ export async function checkBabeldocCached(filePath: string): Promise<{
   cached: boolean;
   dual_path: string;
   mono_path: string;
+  alternate_path?: string;
 }> {
   return apiFetch(
     `${API_BASE}/api/export/babeldoc/cached?file_path=${encodeURIComponent(filePath)}`,
@@ -251,14 +452,19 @@ export async function checkBabeldocCached(filePath: string): Promise<{
 export async function getBabeldocStatus(
   jobId: string,
 ): Promise<BabelDocJob | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45_000);
   try {
     return (await apiFetch(
       `${API_BASE}/api/export/babeldoc/${encodeURIComponent(jobId)}`,
+      { signal: controller.signal },
     )) as BabelDocJob;
   } catch (e) {
     // 404（后端重启丢内存任务）归一为 null，其余错误照抛
-    if (String(e).includes("404")) return null;
+    if ((e as { status?: number })?.status === 404) return null;
     throw e;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -287,9 +493,8 @@ export async function listRunningExports(): Promise<
  */
 export async function waitForBackend(timeoutMs = 120_000): Promise<boolean> {
   if (!isTauri()) return true; // 浏览器 dev：后端由脚本预先拉起
-  const { invoke } = await import("@tauri-apps/api/core");
   try {
-    await invoke("backend_health", { timeoutMs });
+    await invoke("backend_health", { timeout_ms: timeoutMs });
     return true;
   } catch {
     return false;
@@ -338,12 +543,12 @@ export async function runPipeline(
 }
 
 /** 查询流水线状态，返回与 Rust get_pipeline_status 一致的 JSON 字符串 */
-export async function getPipelineStatus(jobId: string): Promise<string> {
+export async function getPipelineStatus(jobId: string, since?: number): Promise<string> {
   if (isTauri()) {
-    return (await invoke("get_pipeline_status", { job_id: jobId })) as string;
+    return (await invoke("get_pipeline_status", { job_id: jobId, since: since ?? null })) as string;
   }
   const r = await apiFetch(
-    `${API_BASE}/api/pipeline/status/${encodeURIComponent(jobId)}`,
+    `${API_BASE}/api/pipeline/status/${encodeURIComponent(jobId)}${since == null ? "" : `?since=${since}`}`,
   );
   return JSON.stringify(r);
 }
@@ -370,6 +575,7 @@ export async function loadConfig(): Promise<string> {
 export async function saveConfig(configStr: string): Promise<void> {
   if (isTauri()) {
     await invoke("save_config", { config_str: configStr });
+    await postJson(`${API_BASE}/api/config/reload`, {});
     return;
   }
   await apiFetch(`${API_BASE}/api/config`, {
@@ -420,24 +626,6 @@ export function assetUrl(src: string): string {
   return src;
 }
 
-/** 打开文件选择对话框。Tauri 返回真实路径；浏览器走上传并返回服务端路径。
- *  两者都带 name（原始文件名）——上传落库后路径是哈希副本，展示名只能靠它 */
-export async function openFileDialog(): Promise<{
-  path: string;
-  name: string;
-} | null> {
-  if (isTauri()) {
-    const selected = await tauriOpen({
-      title: "选择 PDF 文件",
-      filters: [{ name: "PDF", extensions: ["pdf"] }],
-    });
-    if (!selected) return null;
-    const p = selected as string;
-    return { path: p, name: p.split(/[\\/]/).pop() || p };
-  }
-  return uploadViaPicker();
-}
-
 /** 上传文件到后端落库，返回服务端路径 + 原始文件名（title 透传用） */
 export async function uploadFile(file: File): Promise<{
   path: string;
@@ -450,26 +638,4 @@ export async function uploadFile(file: File): Promise<{
     body: form,
   })) as { path: string; name?: string };
   return { path: data.path, name: data.name || file.name || "document.pdf" };
-}
-
-function uploadViaPicker(): Promise<{ path: string; name: string } | null> {
-  return new Promise((resolve) => {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = "application/pdf,.pdf";
-    // 挂载到 DOM（隐藏）：浏览器扩展/自动化工具才能定位并预置文件
-    input.style.display = "none";
-    document.body.appendChild(input);
-    input.onchange = async () => {
-      const file = input.files?.[0];
-      if (!file) return resolve(null);
-      try {
-        resolve(await uploadFile(file));
-      } catch (e) {
-        console.error("上传失败:", e);
-        resolve(null);
-      }
-    };
-    input.click();
-  });
 }

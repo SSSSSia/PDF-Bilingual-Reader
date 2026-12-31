@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod noted_pdf;
 
 use commands::AppState;
 use std::sync::Mutex;
@@ -50,6 +51,8 @@ fn main() {
             commands::get_cache_dir,
             commands::export_content,
             commands::export_copy_file,
+            noted_pdf::export_noted_pdf,
+            commands::library_maintenance,
             commands::test_api_connection,
         ])
         .setup(|_app| {

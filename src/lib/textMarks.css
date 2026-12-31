@@ -1,0 +1,18 @@
+/* 只改变文字底色，保留正文、公式和 PDF 透明文字层自身的前景色。 */
+::highlight(reader-yellow) { background-color: rgb(250 204 21 / .39); }
+::highlight(reader-green)  { background-color: rgb(52 211 153 / .35); }
+::highlight(reader-blue)   { background-color: rgb(96 165 250 / .34); }
+::highlight(reader-pink)   { background-color: rgb(244 114 182 / .34); }
+
+.dark .prose ::highlight(reader-yellow) { background-color: rgb(217 160 0 / .42); }
+.dark .prose ::highlight(reader-green)  { background-color: rgb(16 185 129 / .36); }
+.dark .prose ::highlight(reader-blue)   { background-color: rgb(59 130 246 / .44); }
+.dark .prose ::highlight(reader-pink)   { background-color: rgb(219 39 119 / .4); }
+
+[data-mark-fallback="yellow"] { --mark-color: #eab308; }
+[data-mark-fallback="green"]  { --mark-color: #10b981; }
+[data-mark-fallback="blue"]   { --mark-color: #3b82f6; }
+[data-mark-fallback="pink"]   { --mark-color: #ec4899; }
+[data-reader-scroll] [data-mark-fallback] { box-shadow: -3px 0 var(--mark-color); }
+[data-reader-ink] { position: absolute; inset: 0; pointer-events: none; mix-blend-mode: multiply; }
+[data-reader-ink] span { position: absolute; opacity: .56; background: var(--ink); border-radius: 1px; }

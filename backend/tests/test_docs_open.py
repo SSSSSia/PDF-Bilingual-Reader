@@ -3,6 +3,8 @@
 import asyncio
 import tempfile
 
+import pytest
+
 from pipeline import processor
 from pipeline.processor import TEXT_LAYER_MODEL, open_cached_doc
 from cache.file_cache import ocr_key, translate_key, text_hash, write_cache
@@ -68,6 +70,20 @@ def test_rebuild_fills_translations_from_cache(monkeypatch):
     assert body["translated"] == "图神经网络有助于检索。"
 
 
+def test_rebuild_keeps_standalone_metadata_and_preserves_existing_translation(monkeypatch):
+    d = _setup_cache_dir(monkeypatch)
+    email, doi = "[contact@uni-example.edu ]", "doi: 10.1234/test"
+    write_cache(d, ocr_key("h" * 40, 0, TEXT_LAYER_MODEL),
+                _page_cache(0, [_block(0, f"{email}\n\n{doi}")]))
+    write_cache(d, translate_key(text_hash(doi), "en", "test-model", PROMPT_VERSION),
+                {"translated": "已有译文"})
+    out = asyncio.run(open_cached_doc("h" * 40, 1, ""))
+    assert out["doc_title"] == ""
+    blocks = {b["original"]: b for b in out["pages"][0]["blocks"]}
+    assert blocks[email]["keep_original"] and not blocks[email]["translated"]
+    assert not blocks[doi].get("keep_original") and blocks[doi]["translated"] == "已有译文"
+
+
 def test_rebuild_raises_when_cache_all_missing(monkeypatch):
     _setup_cache_dir(monkeypatch)
     try:
@@ -88,6 +104,66 @@ def test_rebuild_keeps_page_order_on_partial_cache(monkeypatch):
     assert [p["page"] for p in out["pages"]] == [0, 1, 2]
     assert out["pages"][0]["blocks"] == []
     assert out["pages"][1]["blocks"]
+
+
+def test_interrupted_record_rebuilds_partial_cache_even_after_service_change(tmp_path, monkeypatch):
+    import docs_index
+    from cache.file_cache import ocr_profile
+    from pipeline.versions import block_key, translation_profile
+
+    h = "d" * 40
+    cache = str(tmp_path / "cache")
+    monkeypatch.setattr(processor.settings, "config_path", str(tmp_path / "config.json"))
+    monkeypatch.setattr(processor.settings, "cache_dir", cache)
+    ocr = {"model": "vision", "api_url": "https://first.example"}
+    cfg = {"model": "chat", "api_url": "https://first.example", "source_language": "en", "target_language": "zh"}
+    monkeypatch.setattr(processor.settings, "ocr_config", dict(ocr, api_url="https://other.example"))
+    monkeypatch.setattr(processor.settings, "translate_config", dict(cfg, api_url="https://other.example"))
+    docs_index.upsert_doc(str(tmp_path), {
+        "doc_id": h[:16], "pdf_hash": h, "status": "interrupted", "page_count": 2,
+        "pending_profile": translation_profile(cfg, ocr),
+    })
+    text = "Here is the first completed page."
+    write_cache(cache, ocr_key(h, 0, TEXT_LAYER_MODEL, ocr_profile(ocr)), {
+        "blocks": [_block(0, text)],
+    })
+    write_cache(cache, block_key(text, cfg), {"translated": "第一页已完成。"})
+    write_cache(cache, block_key(text, processor.settings.translate_config), {"translated": "另一个服务。"})
+    monkeypatch.setattr(processor, "_extract_doc_title", lambda *_: "")
+    result = asyncio.run(open_cached_doc(h, 2, ""))
+    assert result["pages"][0]["blocks"][0]["translated"] == "第一页已完成。"
+    assert result["pages"][1]["blocks"] == []
+    assert result["active_version"] is None
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_rebuild_formula_uses_original_ocr_source(tmp_path, monkeypatch, legacy):
+    from cache.file_cache import ocr_profile
+    from ocr.formula import formula_cache_key
+    from pipeline import layout
+    from pipeline.versions import translation_profile
+
+    h = "b" * 40
+    cache = str(tmp_path / "cache")
+    fake = tmp_path / "paper.pdf"
+    fake.write_bytes(b"mock")
+    ocr = {"model": "v", "api_url": "https://first.example"}
+    monkeypatch.setattr(processor.settings, "cache_dir", cache)
+    monkeypatch.setattr(processor.settings, "ocr_config", dict(ocr, api_url="https://other.example"))
+    scope = "" if legacy else ocr_profile(ocr)
+    version = {"id": "legacy"} if legacy else translation_profile({"model": "m"}, ocr)
+    bbox = [1, 2, 3, 4]
+
+    def attach(_, pages):
+        pages[0]["blocks"][0]["bbox"] = bbox
+
+    monkeypatch.setattr(layout, "attach_block_bboxes", attach)
+    monkeypatch.setattr(processor, "_extract_doc_title", lambda *_: "")
+    monkeypatch.setattr(processor.sanitize, "is_formula_block", lambda *_: True)
+    write_cache(cache, ocr_key(h, 0, TEXT_LAYER_MODEL, scope), {"blocks": [_block(0, "formula")]})
+    write_cache(cache, formula_cache_key(h, 0, bbox, "v", scope), {"latex": "$x=1$"})
+    result = asyncio.run(open_cached_doc(h, 1, str(fake), version))
+    assert result["pages"][0]["blocks"][0]["translated"] == "$x=1$"
 
 
 def test_extract_doc_title_skips_generic_headings():
@@ -152,7 +228,11 @@ def test_extract_doc_title_rejects_numbered_section_heading():
 # ---------------- /api/docs/open 缺页数记录自愈（v0.14.0/14.1 装机回归） ----------------
 
 
-def test_api_open_doc_heals_record_missing_page_count(tmp_path, monkeypatch):
+@pytest.mark.parametrize("before, after", [
+    ("translating", "interrupted"), ("interrupted", "interrupted"),
+    ("failed", "failed"), ("done", "done"),
+])
+def test_api_open_doc_heals_record_missing_page_count(tmp_path, monkeypatch, before, after):
     """完成钩子曾因作用域缺 display_name 静默失败，索引停留启动半条
     （无 page_count）→ 重开 404 误报「缓存已失效」。open 端应从库副本
     读真实页数重建并回写修复记录。"""
@@ -177,7 +257,7 @@ def test_api_open_doc_heals_record_missing_page_count(tmp_path, monkeypatch):
     doc.save(str(pdf_path))
     doc.close()
 
-    # 两页提取缓存都在（翻译本身是成功的，只是索引记录坏了）
+    # 仅有提取缓存不能证明翻译已经成功。
     write_cache(
         str(tmp_path / "cache"),
         ocr_key("9" * 40, 0, TEXT_LAYER_MODEL),
@@ -189,7 +269,7 @@ def test_api_open_doc_heals_record_missing_page_count(tmp_path, monkeypatch):
         _page_cache(1, [_block(1, "Body text two.", 0)]),
     )
 
-    # 启动半条记录：无 page_count、status 还是 translating
+    # 历史半条记录可以修复，新任务明确失败时仍须保留失败状态。
     docs_index.upsert_doc(
         str(tmp_path),
         {
@@ -197,7 +277,7 @@ def test_api_open_doc_heals_record_missing_page_count(tmp_path, monkeypatch):
             "title": "DEMO Selfheal",
             "file_path": str(pdf_path),
             "pdf_hash": "9" * 40,
-            "status": "translating",
+            "status": before,
         },
     )
 
@@ -211,7 +291,35 @@ def test_api_open_doc_heals_record_missing_page_count(tmp_path, monkeypatch):
     # 记录已回写修复
     healed = docs_index.get_doc(str(tmp_path), "9e642d9cecabedb9")
     assert healed["page_count"] == 2
-    assert healed["status"] == "done"
+    assert healed["status"] == after
+
+
+def test_startup_marks_orphans_interrupted_without_changing_history(tmp_path, monkeypatch):
+    import docs_index
+    import main
+    from unittest.mock import AsyncMock
+
+    data = str(tmp_path)
+    monkeypatch.setattr(main.settings, "config_path", str(tmp_path / "config.json"))
+    monkeypatch.setattr(main.settings, "cache_dir", str(tmp_path / "cache"))
+    monkeypatch.setattr(main.settings, "init", AsyncMock())
+    for doc_id, status in [("a", "translating"), ("b", "translating"), ("c", "done"), ("d", "failed")]:
+        docs_index.upsert_doc(data, {
+            "status": status, "doc_id": doc_id, "file_path": str(tmp_path / "paper.pdf"),
+            "title": "自定义标题", "folder_id": "project", "translation_versions": [{"id": "old"}],
+            **({"reader": "babeldoc"} if doc_id == "b" else {}),
+        })
+    before = docs_index.load_index(data)
+
+    async def startup():
+        async with main.lifespan(main.app):
+            pass
+
+    asyncio.run(startup())
+    assert docs_index.load_index(data) == [
+        {**row, "status": "interrupted"} if row["status"] == "translating" else row
+        for row in before
+    ]
 
 
 def test_done_hook_passes_display_name():

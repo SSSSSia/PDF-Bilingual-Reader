@@ -7,7 +7,7 @@ import asyncio
 
 import pymupdf
 
-from cache.file_cache import ocr_key, read_cache, write_cache
+from cache.file_cache import ocr_key, ocr_profile, read_cache, write_cache
 from config import settings
 from pipeline import processor
 
@@ -66,10 +66,28 @@ def test_vlm_route_mounts_and_records(tmp_path, monkeypatch):
     assert job["stats"]["vlm_fallback"] == 0
     assert job["stats"]["layout_pages"] == 0  # 版面桩不可用：无区域消费
     # 最终产物缓存记录 source（重跑时 stats 可还原来源）
-    cached = read_cache(cache_dir, ocr_key("h1", 0, processor.TEXT_LAYER_MODEL))
+    cached = read_cache(cache_dir, ocr_key("h1", 0, processor.TEXT_LAYER_MODEL, ocr_profile(_CFG)))
     assert cached["source"] == "vlm"
     # job_pages 与 pages 同源（前端轮询见同一对象）
     assert job["pages"][0]["blocks"][0]["original"] == "# Title\n\nBody."
+
+
+def test_ocr_cache_isolated_across_services_and_same_named_models(tmp_path, monkeypatch):
+    pdf = _one_page_pdf(tmp_path)
+    monkeypatch.setattr(settings, "cache_dir", str(tmp_path / "cache"))
+    monkeypatch.setattr(processor, "LayoutProvider", lambda *a, **kw: _NoLayout())
+    calls = []
+
+    async def fake_verified(file_path, pno, pdf_hash, image_dir, config, *args, **kw):
+        calls.append(config["api_url"])
+        return {"md": f"Body {len(calls)}.", "source": "vlm"}
+
+    monkeypatch.setattr(processor.vlm_parse, "parse_page_verified", fake_verified)
+    for url, expected in [("https://a.example", 1), ("https://b.example", 2), ("https://a.example/", 1)]:
+        cfg = {**_CFG, "api_url": url}
+        pages = asyncio.run(processor._load_or_run_ocr(pdf, "hash", cfg, _job()))
+        assert pages[0]["blocks"][0]["original"] == f"Body {expected}."
+    assert len(calls) == 2
 
 
 def test_vlm_killswitch_falls_back_to_textlayer(tmp_path, monkeypatch):
@@ -114,7 +132,7 @@ def test_final_cache_hit_skips_everything(tmp_path, monkeypatch):
     blocks = [{"block_id": 0, "page": 0, "original": "cached", "translated": ""}]
     write_cache(
         cache_dir,
-        ocr_key("h4", 0, processor.TEXT_LAYER_MODEL),
+        ocr_key("h4", 0, processor.TEXT_LAYER_MODEL, ocr_profile(_CFG)),
         {"blocks": blocks, "source": "textlayer"},
     )
 
@@ -152,3 +170,34 @@ def test_scanned_page_routes_to_vision(tmp_path, monkeypatch):
     monkeypatch.setattr(processor, "call_ocr", fake_call_ocr)
     pages = asyncio.run(processor._load_or_run_ocr(pdf, "h5", _CFG, _job()))
     assert pages[0]["blocks"][0]["original"] == "vision result"
+
+
+def test_resume_scanned_pdf_skips_completed_page_groups(tmp_path, monkeypatch):
+    import pytest
+    from ocr.siliconflow import OCR_CONCURRENCY
+
+    size = OCR_CONCURRENCY + 1
+    monkeypatch.setattr(settings, "cache_dir", str(tmp_path / "cache"))
+    monkeypatch.setattr(processor, "count_pages", lambda *_: size)
+    monkeypatch.setattr(processor, "LayoutProvider", lambda *_, **kw: _NoLayout())
+
+    async def scanned(*args, **kwargs):
+        return {"scanned": True}
+
+    calls = []
+
+    async def stop_once(file_path, config, only_pages, page_image_dir):
+        calls.append(only_pages)
+        if size - 1 in only_pages and len(calls) <= 2:
+            raise asyncio.CancelledError
+        return [{"page": i, "blocks": [processor._single_block(i, "扫描页")]} for i in only_pages]
+
+    monkeypatch.setattr(processor.vlm_parse, "parse_page_verified", scanned)
+    monkeypatch.setattr(processor, "call_ocr", stop_once)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(processor._load_or_run_ocr("mock", "h", _CFG, _job()))
+    assert calls == [list(range(size - 1)), [size - 1]]
+    job = _job()
+    pages = asyncio.run(processor._load_or_run_ocr("mock", "h", _CFG, job))
+    assert len(pages) == size and calls[-1] == [size - 1]
+    assert job["stats"]["ocr_cache_hit"] == size - 1

@@ -28,7 +28,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     text: { state: "idle", msg: "" },
   },
 
-  loadConfig: async () => {
+  loadConfig: async (retry = true) => {
     try {
       const raw = (await loadConfig()) as string;
       const config: AppConfig = JSON.parse(raw);
@@ -39,9 +39,9 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       // 但 config 保持 null（Layout 只在「已加载且确无 Key」时才警示，不误报）。
       console.error("Failed to load config:", e);
       const cur = get();
-      if (!cur.configLoaded) {
+      if (retry && !cur.configLoaded) {
         setTimeout(() => {
-          void get().loadConfig();
+          void get().loadConfig(false);
         }, 2000);
         return;
       }
@@ -82,7 +82,7 @@ interface ConfigState {
   /** 是否已完成至少一次启动加载（无论成败）——路由守卫与警示徽标依赖它区分三态 */
   configLoaded: boolean;
   apiTests: { ocr: SectionTest; text: SectionTest };
-  loadConfig: () => Promise<void>;
+  loadConfig: (retry?: boolean) => Promise<void>;
   saveConfig: (config: AppConfig) => Promise<void>;
   setTheme: (theme: "light" | "dark") => Promise<void>;
   setApiTest: (mode: "ocr" | "text", result: SectionTest) => void;

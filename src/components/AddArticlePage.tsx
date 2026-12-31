@@ -1,88 +1,27 @@
-import { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { startTranslation, currentTranslationKey } from "../lib/translationManager";
-import { startBabeldocUpload } from "../lib/babeldocUpload";
-import { useConfigStore } from "../stores/configStore";
+import { useState } from "react";
+import { Link, useLocation } from "react-router-dom";
 import { useUiStore } from "../stores/uiStore";
 import UploadModeToggle from "./common/UploadModeToggle";
-import { openFileDialog, uploadFile, isTauri } from "../lib/bridge";
+import { useLibraryImport } from "./LibraryImport";
 
 /**
- * 添加文章页：
- * 大标题 + 卡片内虚线拖拽区。选择文件后交给 translationManager 后台翻译
- * （轮询不再依赖本页组件生命周期），成功立即返回文档库——进度内联显示，
- * 不占用阅读会话，翻译途中可自由打开其他文献。
+ * 添加文章页与文献库共用导入逻辑。本地阅读直接入库，翻译任务由后台管理。
  */
 export default function AddArticlePage() {
-  const navigate = useNavigate();
-  const [isDragging, setIsDragging] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const uploadMode = useUiStore((s) => s.uploadMode);
-
-  // 按当前选中的翻译模式分流：BabelDOC 模式入库后直接对照生成；
-  // 重排版模式交给 translationManager 后台翻译（成功回文档库看进度）。
-  // 无 Key 前置拦截：未配置直接提示并引导去设置，不发无效任务
-  const handleFile = async (path: string, displayName?: string) => {
-    const { configLoaded, isConfigured } = useConfigStore.getState();
-    if (configLoaded && !isConfigured) {
-      setLocalError("请先在设置中配置 API Key，再添加文章");
-      return;
-    }
-    // 优先用透传的原始文件名：上传落库后路径是 <sha1>.pdf 副本
-    const fileName = displayName || path.split(/[\\/]/).pop() || path;
-    if (useUiStore.getState().uploadMode === "babeldoc") {
-      // 生成器与主翻译并发是内存耗尽风险（DualPdfPage 门禁同口径）
-      if (currentTranslationKey()) {
-        setLocalError("已有翻译任务进行中，BabelDOC 对照需等待其完成后再添加");
-        return;
-      }
-      const err = await startBabeldocUpload(path, fileName);
-      if (err) {
-        setLocalError(err);
-        return;
-      }
-      navigate("/reader/bilingual");
-      return;
-    }
-    const r = await startTranslation(path, fileName);
-    if (r.ok) {
-      navigate("/");
-    } else {
-      setLocalError(r.reason);
-    }
-  };
-
-  const handleBrowse = async () => {
-    const picked = await openFileDialog();
-    if (!picked) return;
-    if (!picked.path.toLowerCase().endsWith(".pdf")) {
-      setLocalError("仅支持 PDF 文件");
-      return;
-    }
-    void handleFile(picked.path, picked.name);
-  };
-
-  const handleDrop = async (e: React.DragEvent) => {
-    // HTML5 拖拽上传（主通道）：drop 的 File 走字节流上传（/api/upload 落库）
-    e.preventDefault();
-    setIsDragging(false);
-    const file = e.dataTransfer.files?.[0];
-    if (!file) return;
-    if (!file.name.toLowerCase().endsWith(".pdf")) {
-      setLocalError("仅支持 PDF 文件");
-      return;
-    }
-    const up = await uploadFile(file);
-    if (up) void handleFile(up.path, up.name);
-  };
+  const folderId = useLocation().state?.folderId as string | undefined;
+  const { handleDrop, handleBrowse, isDragging, setIsDragging, batchDialog } =
+    useLibraryImport(setLocalError, undefined, folderId);
 
   return (
     <div className="mx-auto max-w-3xl pt-8">
+      {batchDialog}
       <Link
-        to="/"
+        to={folderId ? `/folder/${folderId}` : "/"}
         className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-sm font-medium text-slate-500 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
       >
-        ← 返回文档库
+        ← {folderId ? "返回文件夹" : "返回文献库"}
       </Link>
 
       <h1 className="mt-8 text-center text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100 sm:text-3xl">
@@ -90,12 +29,11 @@ export default function AddArticlePage() {
       </h1>
 
       <div className="card mt-8 p-4 sm:p-5">
-        {/* 第一步：选翻译模式（选完再传；记住上次选择） */}
         <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-          选择翻译模式
+          选择添加方式
         </p>
         <div className="mt-3">
-          <UploadModeToggle />
+          <UploadModeToggle onLocalDrop={e=>handleDrop(e,true)}/>
         </div>
 
         <p className="mt-5 flex items-center gap-1.5 border-t border-slate-100 pt-4 text-sm font-medium text-slate-700 dark:border-slate-700 dark:text-slate-300">
@@ -112,13 +50,14 @@ export default function AddArticlePage() {
             <path d="M12 16V4M7 9l5-5 5 5" />
             <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />
           </svg>
-          上传本地文件
+          选择本地文件
         </p>
 
         <div
           role="button"
           tabIndex={0}
           aria-label="拖入或选择 PDF 文件"
+          aria-describedby="article-import-hint"
           onClick={handleBrowse}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
@@ -156,13 +95,15 @@ export default function AddArticlePage() {
           <p className="text-sm text-slate-600 dark:text-slate-300">
             将 PDF 拖放到这里，或{" "}
             <span className="font-medium text-blue-600 hover:underline dark:text-blue-400">
-              点击上传
+              点击选择
             </span>
           </p>
-          <p className="text-xs text-slate-400 dark:text-slate-500">
-            {uploadMode === "babeldoc"
-              ? "仅支持 PDF 文件 · 生成完成后自动打开对照视图"
-              : "仅支持 PDF 文件 · 翻译完成后自动加入文档库"}
+          <p id="article-import-hint" className="text-xs text-slate-600 dark:text-slate-300">
+            {uploadMode === "local"
+              ? "单篇直接打开，多篇批量入库 · 不发起翻译"
+              : uploadMode === "babeldoc"
+              ? "一次选择一篇 PDF · 生成后自动打开原版对照"
+              : "可多选或拖入多篇 PDF · 确认后依次翻译"}
           </p>
         </div>
 

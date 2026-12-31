@@ -19,6 +19,7 @@ export interface TranslateConfig {
   model: string;
   target_language: string;
   source_language: string;
+  terms?: Record<string, string>;
 }
 
 export interface UiConfig {
@@ -31,6 +32,12 @@ export interface TextBlock {
   page: number;
   original: string;
   translated: string;
+  /** 按 PDF 字形校正的显示文本，原文仍用于段落缓存和版本校验。 */
+  display_original?: string;
+  /** 仅含邮箱、网址等标识，读取旧译文时也会重新判断。 */
+  keep_original?: boolean;
+  /** 翻译前的版面核对未通过。本段仅供对照。 */
+  layout_issue?: "glyph" | "order";
   position: { y_start: number; y_end: number };
   /** 原版对照模式：PyMuPDF 页面坐标 [x0,y0,x1,y1]（pt，top-left 原点）；
    * 前缀匹配失败（公式碎块/图内文字/扫描页）为 null/缺省 → 不渲染 overlay。
@@ -53,6 +60,9 @@ export interface TextBlock {
 export interface PageResult {
   page: number;
   blocks: TextBlock[];
+  layout_guard?: { reason: "glyph" | "order"; count: number; image?: string };
+  /** 有可靠版面证据的旧公式页。仅按明确对应的 block_id 引用旧译文。 */
+  reading_rows?: {original: string; block_id?: number; suspect?: boolean}[];
 }
 
 export interface PipelineResult {
@@ -65,6 +75,32 @@ export interface PipelineResult {
   file_path?: string;
   /** FastAPI 错误体字段（非 2xx 响应被转发层原样回传时出现） */
   detail?: string;
+  revision?: number;
+  patches?: TextBlock[];
+  active_version?: string;
+  stats?: TranslationStats;
+}
+
+export interface TranslationStats {
+  tr_total?: number;
+  tr_cache_hit?: number;
+  tr_failed?: number;
+  vlm_fallback?: number;
+}
+
+export interface TranslationVersion {
+  id: string;
+  reflow_version?: string;
+  service_id?: string;
+  compatible?: boolean;
+  model: string;
+  source_language: string;
+  target_language: string;
+  translated_at: string;
+  term_count?: number;
+  tr_failed?: number;
+  tr_total?: number;
+  stats?: TranslationStats;
 }
 
 export interface OCRJob {
@@ -75,6 +111,10 @@ export interface OCRJob {
 /** 文档索引记录：GET /api/docs 返回，主页"已翻译文章"列表用 */
 export interface DocMeta {
   doc_id: string;
+  last_completed_job?: string;
+  doc_title?: string;
+  active_version?: string;
+  translation_versions?: TranslationVersion[];
   title: string;
   file_path: string;
   pdf_hash: string;
@@ -106,6 +146,7 @@ export interface LibraryData {
 /** POST /api/docs/open 返回：缓存重建的已翻译会话 */
 export interface OpenDocResult {
   pages: PageResult[];
+  active_version?: string;
   file_exists: boolean;
   doc_title: string;
   doc: DocMeta;

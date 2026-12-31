@@ -1,31 +1,45 @@
 import asyncio
-import hashlib
+from copy import deepcopy
 import os
+from pathlib import Path
 import re
 import sys
 import time
-from typing import Optional
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import docs_index
 from config import settings
+from pipeline.layout_guard import damaged, guard_pages
+from pipeline.versions import (
+    REFLOW_VERSION,
+    block_key,
+    make_version,
+    merge_glossary,
+    read_snapshot,
+    translation_profile,
+    write_snapshot,
+)
 from ocr import vlm_parse
-from ocr.layout_model import LayoutProvider
-from ocr.siliconflow import call_ocr, split_into_blocks
+from ocr.layout_model import LayoutProvider, ordered_model_path
+from ocr.reflow import repair_page
+from ocr.siliconflow import OCR_CONCURRENCY, call_ocr, split_into_blocks
+from ocr.structure import STANDALONE, promote_titles
 from ocr.textlayer import (
     extract_pages,
+    page_evidence,
     count_pages,
     MIN_TEXT_CHARS,
     _GENERIC_HEADINGS,
 )
 from translate.base import translate_batch, translate_text
-from translate.providers.openai_compat import PROMPT_VERSION
+from translate.providers.openai_compat import TranslationAuthError, TranslationAuthGuard
 from translate import sanitize
 from cache.file_cache import (
     file_hash,
-    text_hash,
     ocr_key,
-    translate_key,
+    ocr_profile,
     read_cache,
     write_cache,
 )
@@ -84,11 +98,21 @@ MAX_CONCURRENCY = 8
 # 注释及其后正文放回文本流（图1 实测：注释被遮罩致图甩
 # 页尾/注释未译），守卫保证不切割模型图表区域（维持现状）；
 # 受影响页产物变化，旧缓存失效重建
-TEXT_LAYER_MODEL = "text-layer-v22"
+# v23：按行校对双栏、跨栏标题、段落缩进，保留 v22 整篇快照供切回。
+# v24：恢复可核实的页末断词符。旧分段和快照仍用对应版本回读。
+# v26：按原始字形恢复小型大写标题，并对公式密集的双栏页按区域提取。
+# v27：逐栏核对与公式边界修正。翻译前隔离不可靠的段落。
+TEXT_LAYER_MODEL = REFLOW_VERSION
+_LEGACY_LAYOUT = "text-layer-v22"
+_OLD_LAYOUTS = (_LEGACY_LAYOUT, "text-layer-v23", "text-layer-v24", "text-layer-v25", "text-layer-v26")
 
 # 视觉 OCR 缓存版本后缀。v2：OCR 结果顶部插入整页快照（扫描页图片/表格可见），
 # 旧缓存无快照需失效——会使扫描页重跑一次视觉 OCR（产生一次 API 调用）。
 VISION_CACHE_SUFFIX = "@v2"
+
+
+def _guard_dir(pdf_hash: str) -> Path:
+    return Path(settings.cache_dir) / "images" / pdf_hash[:16] / TEXT_LAYER_MODEL
 
 
 def _single_block(page: int, text: str) -> dict:
@@ -114,8 +138,12 @@ JOB_TTL_SECONDS = 2 * 60 * 60  # 完成后保留 2 小时，供前端/调试复�
 MAX_RUNNING_JOBS = 2
 
 
+class PipelineBusyError(ValueError):
+    """同时运行的不同翻译任务已达上限。"""
+
+
 def running_job_count() -> int:
-    return sum(1 for j in _jobs.values() if j.get("status") == "running")
+    return sum(1 for j in _jobs.values() if j.get("status") == "running" and not j.get("_cancel"))
 
 
 def list_running_jobs() -> list[dict]:
@@ -128,7 +156,7 @@ def list_running_jobs() -> list[dict]:
             "progress": j.get("progress", 0),
         }
         for jid, j in _jobs.items()
-        if j.get("status") == "running"
+        if j.get("status") == "running" and not j.get("_cancel")
     ]
 
 
@@ -159,7 +187,7 @@ def _evict_jobs() -> None:
 async def run_pipeline(file_path: str, display_name: str | None = None) -> dict:
     """
     启动一次处理任务。
-    - 同一文件（内容哈希 + mtime）重复提交时复用已有任务，避免重复扣费。
+    - 同一文件和配置只复用仍在运行的任务。已结束任务重试时仅复用有效段落。
     - 返回 job_id，由前端轮询 get_pipeline_status 获取结果。
     - file_path 通常是文献库副本（上传即入库）：display_name
       保留用户原始文件名作标题（库副本以哈希命名，basename 不可展示）；
@@ -168,6 +196,7 @@ async def run_pipeline(file_path: str, display_name: str | None = None) -> dict:
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"文件不存在: {file_path}")
 
+    settings.refresh()
     # 无 Key fail-fast：
     # 缺任一 Key 直接拒绝启动，不让任务跑起来再失败——管线各环节的
     # per-block 容错（_translate_chunk 减半重试/单段落空、figtranslate
@@ -180,20 +209,30 @@ async def run_pipeline(file_path: str, display_name: str | None = None) -> dict:
     _evict_jobs()
 
     pdf_hash = file_hash(file_path)
-    job_id = f"{pdf_hash[:16]}_{int(os.path.getmtime(file_path))}"
+    configs = (settings.ocr_config, settings.translate_config)
+    for jid, existing in _jobs.items():
+        if (
+            existing["status"] == "running"
+            and not existing.get("_cancel")
+            and existing.get("_pdf_hash") == pdf_hash
+            and existing.get("_configs") == configs
+        ):
+            return {
+                "job_id": jid,
+                "status": "running",
+                "progress": existing["progress"],
+                "file_path": existing["file_path"],
+                "reused": True,
+            }
 
-    existing = _jobs.get(job_id)
-    if existing:
-        # 已完成或仍在跑，直接复用，不重复计费
-        return {
-            "job_id": job_id,
-            "status": existing["status"],
-            "progress": existing["progress"],
-            "file_path": existing["file_path"],
-            "reused": True,
-        }
+    if running_job_count() >= MAX_RUNNING_JOBS:
+        raise PipelineBusyError(f"已有 {MAX_RUNNING_JOBS} 个翻译任务进行中，请等待完成后再试")
 
+    job_id = f"{pdf_hash[:16]}_{uuid.uuid4().hex}"
     _jobs[job_id] = {
+        "_pdf_hash": pdf_hash,
+        # 从启动到收尾使用同一配置，切模型不会把后半篇写进另一套缓存。
+        "_configs": deepcopy(configs),
         "status": "running",
         "progress": 0,
         "pages": [],
@@ -205,6 +244,8 @@ async def run_pipeline(file_path: str, display_name: str | None = None) -> dict:
             "ocr_total": 0,
             "tr_cache_hit": 0,
             "tr_total": 0,
+            "tr_failed": 0,
+            "tr_success": 0,
             # VLM 主路线页数 / 交叉校验降级页数（前端进度页可见）
             "vlm_pages": 0,
             "vlm_fallback": 0,
@@ -217,19 +258,22 @@ async def run_pipeline(file_path: str, display_name: str | None = None) -> dict:
     # 进行中的文档在文献库"消失"（F5/关开应用后无从发现）。早期登记的
     # doc_id 与完成时一致（pdf_hash[:16]），完成 upsert 按 doc_id 原地补全。
     try:
-        import docs_index
-
+        previous = docs_index.get_doc(settings.data_dir, pdf_hash[:16]) or {}
+        if previous.get("status") != "done":
+            previous["pending_profile"] = translation_profile(settings.translate_config, settings.ocr_config)
         docs_index.upsert_doc(
             settings.data_dir,
             {
+                **previous,
                 "doc_id": pdf_hash[:16],
-                "title": os.path.splitext(
+                "title": previous.get("title") or os.path.splitext(
                     os.path.basename(display_name or file_path)
                 )[0],
                 "file_path": os.path.abspath(file_path),
                 "pdf_hash": pdf_hash,
                 "file_mtime": int(os.path.getmtime(file_path)),
-                "status": "translating",
+                # 重译尚未成功前，继续保留上一版可读状态。
+                "status": "done" if previous.get("status") == "done" else "translating",
             },
         )
     except Exception as e:
@@ -244,25 +288,70 @@ async def run_pipeline(file_path: str, display_name: str | None = None) -> dict:
     }
 
 
+def _record_stopped(job: dict, status: str) -> None:
+    """仅更新尚未完成且没有同文献在跑的条目。不能覆盖成功版本或复活已删文献。"""
+    pdf_hash = job.get("_pdf_hash")
+    if not pdf_hash or any(
+        other is not job and other.get("_pdf_hash") == pdf_hash
+        and other["status"] == "running" and not other.get("_cancel")
+        for other in _jobs.values()
+    ):
+        return
+    try:
+        doc = docs_index.get_doc(settings.data_dir, pdf_hash[:16])
+        if doc and doc.get("status") == "translating":
+            docs_index.upsert_doc(settings.data_dir, {**doc, "status": status})
+    except OSError as err:
+        print(f"[docs_index] 记录任务状态时出错: {err}")
+
+
 def cancel_job(job_id: str) -> bool:
     """请求取消进行中的翻译任务（删除文献联动）。
 
-    协作式取消：只置标记，_process_pipeline 在页边界/阶段边界检查后停机，
-    任务标记为 failed（error=已取消）且**不回写文献索引**——已删除的
-    文献不会在任务完成后重新出现在文献库。进行中的单页/单块自然结束。
+    置标记并取消等待中的异步任务（包括批量请求内部的重试）。
+    标记覆盖任务尚未调度或恰好从等待恢复的情况，取消后停止调度并标记中断。
     """
     job = _jobs.get(job_id)
     if not job or job["status"] != "running" or job.get("_cancel"):
         return False
     job["_cancel"] = True
+    task = job.get("_task")
+    if task is not None and not task.done():
+        task.cancel()
+    _record_stopped(job, "interrupted")
     return True
 
 
-def _split_page(page: dict) -> dict:
+def _check_cancelled(job: dict) -> None:
+    if job.get("_cancel"):
+        raise asyncio.CancelledError
+
+
+async def _run_translation_group(guard: TranslationAuthGuard, action, arguments) -> None:
+    """保留普通段落失败的补翻机会。鉴权被拒时收回在途与等待信号量的任务。"""
+    tasks = []
+
+    async def run_one(args):
+        try:
+            guard.check()
+            await action(*args)
+        except TranslationAuthError as exc:
+            guard.status_code = exc.status_code
+            for task in tasks:
+                if task is not asyncio.current_task() and not task.done():
+                    task.cancel()
+
+    for args in arguments:
+        tasks.append(asyncio.create_task(run_one(args)))
+    await asyncio.gather(*tasks, return_exceptions=True)
+    guard.check()
+
+
+def _split_page(page: dict, *, legacy_layout: bool = False) -> dict:
     """将一页 OCR 结果（整页 markdown 单个 block）切成段/句级多个 block。"""
     src_blocks = page.get("blocks", [])
     full_text = src_blocks[0]["original"] if src_blocks else ""
-    parts = split_into_blocks(full_text)
+    parts = split_into_blocks(full_text, legacy_layout=legacy_layout)
     blocks = [
         {
             "block_id": i,
@@ -295,12 +384,13 @@ _STRUCT_START = re.compile(
     r"|(?:Figure|Fig\.?|Tab\.?|Table|图|表)\s*\d+\s*[:：.])",
     re.IGNORECASE,
 )
-_SKIP_STOP = re.compile(r"^#{1,2}\s")  # 章节标题：合并的硬边界
 _MERGE_SKIP_MAX = 8  # 最多跳过的结构块数（图表密集页实测需 4+）
 # 列表项可作为合并源（不能当合并目标）：列表项段落跨页续写
 # （"- We delineate ... discussing both" + 次页 "the progress and ..."），
 # 一刀切排除会让列表项永远残缺
 _LIST_ITEM = re.compile(r"^[-*+]\s")
+_TABLE_CAPTION = re.compile(r"^(?:Table|Tab\.?|表)\s*\d+\s*[:：.]", re.I)
+_TABLE_NUMBERS = re.compile(r"\b\d+(?:\.\d+)?\b")
 # 英文虚词结尾 = 句子被拦腰切断的强信号（介词/冠词/连词/限定词收尾）
 _FUNCTION_TAIL = re.compile(
     r"\b(of|the|and|in|to|a|an|for|with|on|by|at|from|or|as|its|their|his|her|"
@@ -316,6 +406,15 @@ def _is_plain(t: str) -> bool:
     return bool(t) and not _PURE_IMAGE.match(t) and not _STRUCT_START.match(t)
 
 
+def _merge_barrier(text: str) -> bool:
+    if damaged(text) or STANDALONE.match(text) or sanitize.is_standalone_metadata(text):
+        return True
+    # 短表格行（方法名 + 多列数值）不是正文的断句。
+    if len(text) <= 120 and len(_TABLE_NUMBERS.findall(text)) >= 3:
+        return sum(c.isdigit() for c in text) >= .5 * sum(c.isalpha() for c in text)
+    return False
+
+
 def _merge_cross_page(pages: list) -> list:
     """全文续段合并（原地修改 pages，返回同一引用）。"""
     # 平铺序列持有引用：合并 = A 追加目标文本 + 目标从所属页移除
@@ -323,10 +422,15 @@ def _merge_cross_page(pages: list) -> list:
         (pg, b) for pg in pages for b in pg.get("blocks", [])
     ]
     i = 0
+    last_source = -1
     while i < len(seq):
+        if last_source != i:
+            last_page = seq[i][0]["page"]
+            last_source = i
         o1 = (seq[i][1].get("original") or "").strip()
         if (
-            (not _is_plain(o1) and not _LIST_ITEM.match(o1))
+            seq[i][1].get("layout_issue") or _merge_barrier(o1)
+            or (not _is_plain(o1) and not _LIST_ITEM.match(o1))
             or o1.endswith(_BLOCK_TERMINAL)
         ):
             i += 1
@@ -335,14 +439,27 @@ def _merge_cross_page(pages: list) -> list:
         # 章节标题 = 硬边界（跨标题续接必错，放弃 A），最多跳 8 个
         j = i + 1
         while j < len(seq):
-            oj = (seq[j][1].get("original") or "").strip()
-            if _is_plain(oj):
+            # 不能跨过整页缺失的识别结果。长段落连续跨页时以最后一次吸收的页为准。
+            if seq[j][0]["page"] > last_page + 1:
+                j = len(seq)
                 break
-            if _SKIP_STOP.match(oj) or j - i > _MERGE_SKIP_MAX:
+            oj = (seq[j][1].get("original") or "").strip()
+            if seq[j][1].get("layout_issue") or _merge_barrier(oj) or j - i > _MERGE_SKIP_MAX:
                 j = len(seq)  # 硬边界或跳太远：放弃
+                break
+            if _is_plain(oj):
                 break
             j += 1
         if j >= len(seq):
+            i += 1
+            continue
+        # 无框表格的最后一个单元格可能只有一两个词。其前有成排数值，
+        # 其后是表注时，不能跨过表注吸收后面的正文续句。
+        if (j > i + 1 and len(o1) <= 120
+                and _TABLE_CAPTION.match(seq[i+1][1].get("original") or "")
+                and len(_TABLE_NUMBERS.findall(o1 + " " + (
+                    seq[i-1][1].get("original", "") if i else ""
+                ))) >= 3):
             i += 1
             continue
         o2 = (seq[j][1].get("original") or "").strip()
@@ -360,6 +477,7 @@ def _merge_cross_page(pages: list) -> list:
         merged = (o1[:-1] + o2) if o1.endswith("-") else (o1 + " " + o2)
         seq[i][1]["original"] = merged
         pg_b, b_b = seq[j]
+        last_page = pg_b["page"]
         pg_b["blocks"].remove(b_b)
         seq.pop(j)
         # 不 i+=1：合并后 A 仍可能未完结（连环续段），下一轮继续找
@@ -417,7 +535,7 @@ def _extract_doc_title(pages: list, file_path: str | None = None) -> str:
             from ocr.title_detect import detect_title
 
             t = detect_title(file_path)
-            if t:
+            if t and not damaged(t) and not sanitize.is_standalone_metadata(t):
                 return t
         except Exception as e:  # noqa: BLE001 —— 几何检测失败回退文本启发式
             print(f"[title] 几何检测失败，回退文本启发式: {e}")
@@ -430,7 +548,7 @@ def _extract_doc_title(pages: list, file_path: str | None = None) -> str:
         if not m:
             continue
         text = m.group(1).strip()
-        if _is_generic_heading(text):
+        if damaged(text) or _is_generic_heading(text) or sanitize.is_standalone_metadata(text):
             continue
         return text
     # 优先级 2：首页首个正文块（跳过标题块/图片/结构块/通用名）
@@ -440,7 +558,7 @@ def _extract_doc_title(pages: list, file_path: str | None = None) -> str:
             continue
         if _PURE_IMAGE.match(text) or not _is_plain(text):
             continue
-        if _is_generic_heading(text):
+        if damaged(text) or _is_generic_heading(text) or sanitize.is_standalone_metadata(text):
             continue
         return text
     return ""
@@ -506,6 +624,34 @@ def _remove_running_header(pages: list, doc_title: str) -> None:
         ]
 
 
+def _upgrade_cached_page(file_path: str, pno: int, cached: dict, image_dir: str, regions=None) -> dict:
+    """仅新任务升级旧页。模型结果保留原有内容和图片，文本层可直接在本地重提。"""
+    import pymupdf
+
+    if len(cached["blocks"]) != 1:
+        return cached
+    try:
+        if regions and cached.get("source") == "textlayer":
+            md, _ = vlm_parse.local_page(file_path, pno, image_dir, regions)
+        elif regions:
+            # 原模型页已有图表引用，沿用原文和图片，不重新提交识别或重复插图。
+            prep = vlm_parse._prepare(file_path, pno, None, regions)
+            md = vlm_parse._finalize_md(prep, cached["blocks"][0]["original"])
+        elif cached.get("source") == "textlayer":
+            md = extract_pages(file_path, [pno], image_dir)[0]
+        else:
+            with pymupdf.open(file_path) as pdf:
+                lines, gutter, fonts = page_evidence(pdf[pno], pno == 0)
+            original = cached["blocks"][0]["original"]
+            md = repair_page(original, lines, gutter, dict(fonts.get("headings", [])))
+            md = promote_titles(md, [(key, "", level) for key, level in fonts.get("sections", [])])
+        if md:
+            return {**cached, "blocks": [_single_block(pno, md)]}
+    except Exception as exc:
+        print(f"[reflow] p{pno+1} 本地升级失败，沿用已缓存的识别结果: {exc}")
+    return cached
+
+
 async def _load_or_run_ocr(file_path: str, pdf_hash: str, config: dict, job: dict) -> list:
     """混合提取 + 页级流式挂载：
 
@@ -518,11 +664,12 @@ async def _load_or_run_ocr(file_path: str, pdf_hash: str, config: dict, job: dic
        任务一次性创建、按页序 await——首页就绪即挂载，前端页序稳定；
     4. 两类结果统一按页缓存（伪模型名隔离），重跑同一文件秒开。
 
-    vlm 关闭开关（config.json 的 ocr.vlm.enabled=false，或未配 API Key）
-    → 整体回退旧文本层路径，行为与 v18 一致。
+    关闭 VLM 或未配置密钥时，数字页仍可在本地用已安装的排序模型、
+    PDF 文字层及书签提取。扫描页沿用视觉 OCR 路线。
     """
     cache_dir = settings.cache_dir
     vision_model = config.get("model", "")
+    profile = ocr_profile(config)
 
     # 页数探测（毫秒级）
     total_pages = await asyncio.to_thread(count_pages, file_path)
@@ -536,7 +683,8 @@ async def _load_or_run_ocr(file_path: str, pdf_hash: str, config: dict, job: dic
     job["pages"] = job_pages
     job["progress"] = 8
 
-    image_dir = os.path.join(cache_dir, "images", pdf_hash[:16])
+    # 旧快照中的图表不能被新版的截图范围覆盖。
+    image_dir = os.path.join(cache_dir, "images", pdf_hash[:16], TEXT_LAYER_MODEL)
     os.makedirs(image_dir, exist_ok=True)  # 图表快照的落盘目录（曾漏建致快照全灭）
     pages: list = [None] * total_pages
     vision_pages: list[int] = []
@@ -548,14 +696,27 @@ async def _load_or_run_ocr(file_path: str, pdf_hash: str, config: dict, job: dic
     sem = asyncio.Semaphore(vlm_parse.CONCURRENCY)
     pending: dict[int, asyncio.Task] = {}
     vlm_todo: list[int] = []
+    local_todo: dict[int, dict | None] = {}
+    data_dir = os.path.dirname(os.path.abspath(cache_dir))
+    has_order_model = bool(ordered_model_path(data_dir))
 
     for i in range(total_pages):
-        if job.get("_cancel"):
-            job["status"] = "failed"
-            job["error"] = "已取消（文献已删除）"
-            return
+        _check_cancelled(job)
         # 最终产物缓存命中 → 直接挂载（VLM/降级来源随缓存记录，供 stats）
-        cached = read_cache(cache_dir, ocr_key(pdf_hash, i, TEXT_LAYER_MODEL))
+        page_key = ocr_key(pdf_hash, i, TEXT_LAYER_MODEL, profile)
+        cached = read_cache(cache_dir, page_key)
+        if not (cached and cached.get("blocks")):
+            for previous in reversed(_OLD_LAYOUTS):
+                old = read_cache(cache_dir, ocr_key(pdf_hash, i, previous, profile))
+                if old and old.get("blocks"):
+                    break
+            if old and old.get("blocks"):
+                if has_order_model:
+                    local_todo[i] = old
+                    continue
+                cached = await asyncio.to_thread(_upgrade_cached_page, file_path, i, old, image_dir)
+                if cached is not old:
+                    write_cache(cache_dir, page_key, cached)
         if cached and cached.get("blocks"):
             pages[i] = {"page": i, "blocks": cached["blocks"]}
             job_pages[i] = pages[i]
@@ -564,45 +725,51 @@ async def _load_or_run_ocr(file_path: str, pdf_hash: str, config: dict, job: dic
                 job["stats"]["vlm_fallback"] += 1
             else:
                 job["stats"]["vlm_pages"] += 1
+            continue
+        # 已识别的扫描页先回填，不再重复渲染或发给版面模型。
+        vcached = read_cache(
+            cache_dir, ocr_key(pdf_hash, i, vision_model + VISION_CACHE_SUFFIX, profile)
+        )
+        if vcached and vcached.get("blocks"):
+            pages[i] = {"page": i, "blocks": vcached["blocks"]}
+            job_pages[i] = pages[i]
+            job["stats"]["ocr_cache_hit"] += 1
         elif vlm_enabled:
             vlm_todo.append(i)  # 先收集，provider 就绪后再建任务（见下）
+        elif has_order_model:
+            local_todo[i] = None
         else:
             md = (await asyncio.to_thread(extract_pages, file_path, [i], image_dir))[0]
             if md:  # 有文本层
                 blocks = [_single_block(i, md)]
                 write_cache(
                     cache_dir,
-                    ocr_key(pdf_hash, i, TEXT_LAYER_MODEL),
+                    ocr_key(pdf_hash, i, TEXT_LAYER_MODEL, profile),
                     {"blocks": blocks, "source": "textlayer"},
                 )
                 pages[i] = {"page": i, "blocks": blocks}
                 job_pages[i] = pages[i]
-            else:  # 无文本层 → 视觉路线（先查缓存，未命中挂占位保持页序）
-                vcached = read_cache(
-                    cache_dir, ocr_key(pdf_hash, i, vision_model + VISION_CACHE_SUFFIX)
-                )
-                if vcached and vcached.get("blocks"):
-                    pages[i] = {"page": i, "blocks": vcached["blocks"]}
-                    job_pages[i] = pages[i]
-                    job["stats"]["ocr_cache_hit"] += 1
-                else:
-                    vision_pages.append(i)
+            else:
+                vision_pages.append(i)
 
-    # 版面模型信号源：VLM 页统一取一次 DocLayout-YOLO 区域
+    # 一篇文献共享一个本地模型进程，数字页和旧页升级按需读取同一份结构。
     # （子进程跑随包 babeldoc 运行时，缓存优先）。必须在建页任务**之前**
     # start——regions 依赖 start 创建的页级 future，早于 start 调用会
     # 恒 None（竞态防复发）。任何失败都只是退回无版面信号行为。
     layout = None
     job["stats"].setdefault("layout_pages", 0)
-    if vlm_todo:
+    if vlm_todo or local_todo:
         layout = LayoutProvider(
             file_path,
             pdf_hash,
             cache_dir,
-            data_dir=os.path.dirname(os.path.abspath(cache_dir)),
+            data_dir=data_dir,
         )
         try:
-            await layout.start(vlm_todo)
+            await layout.start(sorted([*vlm_todo, *local_todo]))
+        except asyncio.CancelledError:
+            await layout.close()
+            raise
         except Exception as e:  # noqa: BLE001 —— 版面信号是增强，不是依赖
             print(f"[layout] 版面模型启动失败（降级为无版面信号）: {e}")
             layout = None
@@ -632,26 +799,42 @@ async def _load_or_run_ocr(file_path: str, pdf_hash: str, config: dict, job: dic
     # 其余任务（防孤儿任务与「exception never retrieved」噪音）
     try:
         for i in range(total_pages):
+            _check_cancelled(job)
+            if i in local_todo:
+                regions = await layout.regions(i) if layout is not None else None
+                old = local_todo[i]
+                if old is not None:
+                    upgraded = await asyncio.to_thread(
+                        _upgrade_cached_page, file_path, i, old, image_dir, regions
+                    )
+                    if upgraded is not old:
+                        write_cache(cache_dir, ocr_key(pdf_hash, i, TEXT_LAYER_MODEL, profile), upgraded)
+                    job["stats"]["ocr_cache_hit"] += 1
+                    counter = "vlm_fallback" if old.get("source") == "textlayer" else "vlm_pages"
+                    job["stats"][counter] += 1
+                    pages[i] = {"page": i, "blocks": upgraded["blocks"]}
+                else:
+                    md, prep = await asyncio.to_thread(vlm_parse.local_page, file_path, i, image_dir, regions)
+                    if md and (len(md) >= MIN_TEXT_CHARS or prep["refs"]):
+                        blocks = [_single_block(i, md)]
+                        write_cache(cache_dir, ocr_key(pdf_hash, i, TEXT_LAYER_MODEL, profile),
+                                    {"blocks": blocks, "source": "textlayer"})
+                        pages[i] = {"page": i, "blocks": blocks}
+                    else:
+                        vision_pages.append(i)
+                if pages[i] is not None:
+                    job_pages[i] = pages[i]
             if pages[i] is not None or i not in pending:
                 job["progress"] = 8 + int((i + 1) / total_pages * 22)
                 continue
             res = await pending[i]
             if res.get("scanned"):
-                vcached = read_cache(
-                    cache_dir,
-                    ocr_key(pdf_hash, i, vision_model + VISION_CACHE_SUFFIX),
-                )
-                if vcached and vcached.get("blocks"):
-                    pages[i] = {"page": i, "blocks": vcached["blocks"]}
-                    job_pages[i] = pages[i]
-                    job["stats"]["ocr_cache_hit"] += 1
-                else:
-                    vision_pages.append(i)  # 保持占位，循环后统一视觉 OCR
+                vision_pages.append(i)  # 保持占位，循环后分批做视觉 OCR
             else:
                 blocks = [_single_block(i, res["md"] or "")]
                 write_cache(
                     cache_dir,
-                    ocr_key(pdf_hash, i, TEXT_LAYER_MODEL),
+                    ocr_key(pdf_hash, i, TEXT_LAYER_MODEL, profile),
                     {"blocks": blocks, "source": res["source"], "bag": res.get("bag")},
                 )
                 if res["source"] == "vlm":
@@ -665,33 +848,32 @@ async def _load_or_run_ocr(file_path: str, pdf_hash: str, config: dict, job: dic
                 pages[i] = {"page": i, "blocks": blocks}
                 job_pages[i] = pages[i]
             job["progress"] = 8 + int((i + 1) / total_pages * 22)
-    except Exception:
+    except (asyncio.CancelledError, Exception):
         for t in pending.values():
             t.cancel()
-        if layout is not None:
-            await layout.close()
+        await asyncio.gather(*pending.values(), return_exceptions=True)
         raise
+    finally:
+        if layout is not None:
+            job["stats"]["layout_pages"] = layout.stats["used"]
+            job["stats"]["layout_status"] = layout.status
+            await layout.close()
 
-    # 扫描页走视觉 OCR（只调缺的页），结果原地替换占位。
-    # page_image_dir：扫描页整页快照存盘并插入正文顶部（原模原样展示）。
-    if vision_pages:
+    # 按并发上限分批渲染并落盘，中断后保留整批已完成页，避免整本扫描件 PNG 常驻内存。
+    for start in range(0, len(vision_pages), OCR_CONCURRENCY):
+        _check_cancelled(job)
         vis = await call_ocr(
-            file_path, config, only_pages=vision_pages, page_image_dir=image_dir
+            file_path, config, only_pages=vision_pages[start : start + OCR_CONCURRENCY],
+            page_image_dir=image_dir,
         )
         for p in vis:
             pages[p["page"]] = p
             job_pages[p["page"]] = p  # 占位时序即页序，索引对齐
             write_cache(
                 cache_dir,
-                ocr_key(pdf_hash, p["page"], vision_model + VISION_CACHE_SUFFIX),
+                ocr_key(pdf_hash, p["page"], vision_model + VISION_CACHE_SUFFIX, profile),
                 {"blocks": p["blocks"]},
             )
-
-    # 版面信号源收尾：统计进 job stats（前端进度页/日志可见降级状态）
-    if layout is not None:
-        job["stats"]["layout_pages"] = layout.stats["used"]
-        job["stats"]["layout_status"] = layout.status
-        await layout.close()
 
     result = [p for p in pages if p is not None]
     if not result:
@@ -699,18 +881,36 @@ async def _load_or_run_ocr(file_path: str, pdf_hash: str, config: dict, job: dic
     return result
 
 
+def _restore_standalone_metadata(block: dict, t_cfg: dict, *, legacy: bool = False) -> bool:
+    """独立地址不参加翻译和重试，已有译文仍按原缓存键保留。"""
+    original = block["original"]
+    if not sanitize.is_standalone_metadata(original):
+        return False
+    cached = read_cache(settings.cache_dir, block_key(original, t_cfg, legacy=legacy))
+    translated = (cached or {}).get("translated") or ""
+    if translated.strip():
+        block["translated"] = translated
+    else:
+        block["keep_original"] = True
+    return True
+
+
 async def _process_pipeline(
     file_path: str, job_id: str, pdf_hash: str, display_name: str | None = None
 ):
     job = _jobs[job_id]
     stats = job["stats"]
+    job["_task"] = asyncio.current_task()
+    fig_jobs: list[tuple] = []
+    text_blocks: list[dict] = []
     try:
-        # 处理前刷新配置，使改 Key/模型后无需重启（R7）
-        settings.refresh()
+        _check_cancelled(job)
+        ocr_cfg, translate_cfg = job["_configs"]
 
         # ---- 阶段 1：OCR（0% ~ 30%）----
         job["progress"] = 5
-        pages = await _load_or_run_ocr(file_path, pdf_hash, settings.ocr_config, job)
+        pages = await _load_or_run_ocr(file_path, pdf_hash, ocr_cfg, job)
+        _check_cancelled(job)
         # 把每页「整块 markdown」切成段/句级 block（对照粒度，见决策），
         # 切块发生在 OCR 缓存读取之后，因此不动 OCR 缓存粒度。
         pages = [_split_page(p) for p in pages]
@@ -724,6 +924,11 @@ async def _process_pipeline(
         # 真标题块带 "# " 前缀不受影响；比对时去掉 markdown 强调符
         # （标题块是 "# **Title**" 而页眉是裸文本）
         _remove_running_header(pages, doc_title)
+        await asyncio.to_thread(guard_pages, pages, file_path, _guard_dir(pdf_hash))
+        if pages and pages[0].get("layout_guard", {}).get("reason") == "order":
+            doc_title = ""
+        stats["guarded_blocks"] = sum(p.get("layout_guard", {}).get("count", 0) for p in pages)
+        stats["guarded_pages"] = sum("layout_guard" in p for p in pages)
         # 跨页段落合并：紧跟模式不再把跨页同段显示成两块残文
         pages = _merge_cross_page(pages)
         # 原版对照模式：为每个最终块标注页面坐标 bbox，
@@ -738,22 +943,11 @@ async def _process_pipeline(
         job["progress"] = 30
 
         # ---- 阶段 2：翻译（30% ~ 100%）----
-        if job.get("_cancel"):
-            job["status"] = "failed"
-            job["error"] = "已取消（文献已删除）"
-            return
-        t_cfg = dict(settings.translate_config)  # 拷贝：术语表等运行期注入不污染全局配置
+        _check_cancelled(job)
+        auth = TranslationAuthGuard()
+        t_cfg = dict(translate_cfg, _auth_guard=auth)
         target_lang = t_cfg.get("target_language", "en")
         source_lang = t_cfg.get("source_language", "zh")
-        model = t_cfg.get("model", "")
-
-        # 术语表两遍法 Pass 0：全文翻译前先抽术语，注入系统提示词。
-        # 失败自动降级直译（glossary 返回 {}），绝不阻塞主链路。
-        from translate.glossary import build_glossary
-
-        glossary = await build_glossary(pages, t_cfg, settings.cache_dir, pdf_hash)
-        if glossary:
-            t_cfg["glossary"] = glossary
         # 论文标题随术语表一起注入提示词（合并前已提取）
         if doc_title:
             t_cfg["doc_title"] = doc_title
@@ -762,7 +956,6 @@ async def _process_pipeline(
         # 元组第 4 位 = 该块所处的当前小节标题（注入系统
         # 提示词做术语消歧的近端语境，随块顺序滚动更新）
         pending: list[tuple] = []  # (page, block, cache_key, section)
-        fig_jobs: list[tuple] = []  # (block, cache_key, Task)——译制图与文本块并发
         cur_section = ""
         for page in pages:
             for block in page["blocks"]:
@@ -772,8 +965,12 @@ async def _process_pipeline(
                 # 与单块重翻键一致。改动会使旧缓存自然失效重翻（期望行为）
                 original = sanitize.normalize_math_letters(original)
                 block["original"] = original
-                if not original:
+                if not original or block.get("layout_issue"):
                     block["translated"] = ""
+                    if original.startswith("#"):
+                        cur_section = ""
+                    continue
+                if _restore_standalone_metadata(block, t_cfg):
                     continue
                 if original.startswith("#"):
                     cur_section = original.lstrip("#").strip()[:80]
@@ -783,9 +980,7 @@ async def _process_pipeline(
                     # 走"译制图"管线并并发调度（串行 await 曾把进度堵在 30%）。
                     block["translated"] = original
                     if FIGURE_TRANSLATION_ENABLED:
-                        key = translate_key(
-                            text_hash(original), target_lang, model, PROMPT_VERSION
-                        )
+                        key = block_key(original, t_cfg)
                         cached = read_cache(settings.cache_dir, key)
                         if cached and cached.get("translated"):
                             block["translated"] = cached["translated"]
@@ -819,7 +1014,7 @@ async def _process_pipeline(
                             pdf_hash,
                             page["page"],
                             bbox,
-                            settings.ocr_config,
+                            ocr_cfg,
                             settings.cache_dir,
                         )
                         if cached_latex:
@@ -831,9 +1026,8 @@ async def _process_pipeline(
                 if sanitize.has_heavy_math(original):
                     block["formula_hint"] = True
                     block["math_mixed"] = True
-                key = translate_key(
-                    text_hash(original), target_lang, model, PROMPT_VERSION
-                )
+                text_blocks.append(block)
+                key = block_key(original, t_cfg)
                 cached = read_cache(settings.cache_dir, key)
                 if (
                     cached
@@ -858,15 +1052,27 @@ async def _process_pipeline(
 
         total = max(len(pending), 1)
         done = 0
-        # 并发按「块组」计：每组一次合并请求（6 段），请求数约为逐条模式的 1/6
+        # 并发按块组计，每组至多 10 段。
         sem = asyncio.Semaphore(MAX_CONCURRENCY)
 
         # 提前挂载 pages：block 对象是引用，翻译过程中前端轮询即可渐进看到已完成的译文
         job["pages"] = pages
 
+        # 全文命中时也跳过自动术语提取，避免重跑已完成任务重复请求。
+        auto = {}
+        if pending:
+            from translate.glossary import build_glossary
+
+            auto = await build_glossary(pages, t_cfg, settings.cache_dir, pdf_hash)
+            _check_cancelled(job)
+            # 术语提取对一般异常会降级为直译，凭据错误则直接停止。
+            auth.check()
+        t_cfg["glossary"] = merge_glossary(auto, t_cfg.get("terms"))
+
         async def _translate_chunk(chunk: list[tuple], advance: bool = True):
             nonlocal done
             async with sem:
+                _check_cancelled(job)
                 texts = [b["original"] for _, b, _, _ in chunk]
                 # 小节语境注入：取块组内最靠后的非空小节
                 # （最接近本批结尾的阅读位置）；浅拷贝配置避免并发污染
@@ -888,16 +1094,21 @@ async def _process_pipeline(
                         raise ValueError(
                             f"译文数量不匹配: 期望 {len(texts)} 得到 {len(outs)}"
                         )
+                except TranslationAuthError:
+                    raise
                 except Exception:
                     # 批量失败：逐条回退，宁可慢不可丢
                     outs = []
                     for p, _restore in protected:
+                        _check_cancelled(job)
                         try:
                             outs.append(
                                 await translate_text(
                                     p, source_lang, target_lang, cfg
                                 )
                             )
+                        except TranslationAuthError:
+                            raise
                         except Exception as e:
                             print(f"[translate] 单段翻译失败: {e}")
                             outs.append("")
@@ -918,7 +1129,7 @@ async def _process_pipeline(
                     # 曾落缓存，此后每轮命中每轮展示（ToG 摘要实测
                     # 晚）
                     _orig = block.get("original") or ""
-                    if not sanitize.is_echo(
+                    if block["translated"].strip() and not sanitize.is_echo(
                         _orig,
                         block["translated"],
                         target_lang,
@@ -940,11 +1151,9 @@ async def _process_pipeline(
             pending[i : i + 10] for i in range(0, len(pending), 10)
         ]
 
-        try:
-            await asyncio.gather(*[_translate_chunk(c) for c in chunks])
-        except Exception:
-            # 单个 chunk 失败不应让整本书前功尽弃：已完成的保留，失败的留空
-            pass
+        # 等本轮所有批次收尾后再补翻，防止首个异常导致同一段并行重试。
+        await _run_translation_group(auth, _translate_chunk, ((c,) for c in chunks))
+        _check_cancelled(job)
 
         # 失败块补翻一轮（用户截图反馈"待翻译…"残留）：瞬时故障（限流/
         # 网络抖动）导致的空译文，重试一次即可恢复；仍失败保持留空不阻塞。
@@ -975,23 +1184,13 @@ async def _process_pipeline(
                 f"[translate] {len(retry)} 个块译文为空/回声，补翻一轮"
             )
             retry_chunks = [retry[i : i + 10] for i in range(0, len(retry), 10)]
-            try:
-                # advance=False：补翻不计进度——否则 done 二次累加，
-                # 进度条冲破 100% 还持续上涨
-                await asyncio.gather(
-                    *[_translate_chunk(c, advance=False) for c in retry_chunks]
-                )
-            except Exception:
-                pass
-            # 补翻后仍是回声（参考文献等模型必然原样照抄的内容，重试也无解）：
-            # 清空译文保持"待翻译"状态——比拿英文原文冒充译文更诚实，
-            # 用户可用段落级手动翻译按钮重试
+            # advance=False：补翻不重复计入进度。
+            await _run_translation_group(
+                auth, _translate_chunk, ((c, False) for c in retry_chunks)
+            )
+            _check_cancelled(job)
             for _, block, _, _ in retry:
-                if sanitize.is_echo(
-                    block.get("original") or "",
-                    block.get("translated") or "",
-                    target_lang,
-                ):
+                if _needs_retry(block):
                     block["translated"] = ""
 
         # 译制图任务收尾：与文本翻译并发执行，文本翻完这里等它们落盘。
@@ -1032,13 +1231,14 @@ async def _process_pipeline(
                     ]
                     parts: list[str] = []
                     for seg in segs:
+                        _check_cancelled(job)
                         try:
                             r = await recognize_block_formula(
                                 file_path,
                                 pdf_hash,
                                 seg["page"],
                                 seg["bbox"],
-                                settings.ocr_config,
+                                ocr_cfg,
                                 settings.cache_dir,
                             )
                             parts.append(r["latex"].strip())
@@ -1046,93 +1246,116 @@ async def _process_pipeline(
                             print(f"[formula] 段识别失败（块保留原状）: {e}")
                             return
                     md = "\n\n".join(p for p in parts if p)
-                    if not md:
+                    if not md or damaged(md):
                         return
                     # 混合块判定与前端同阈值：识别结果含足量正文 → 重译
                     words = len(re.findall(r"[A-Za-z]{2,}", md))
                     if words < 10:
                         block["translated"] = md
                         return
-                    block["original"] = md
+                    _check_cancelled(job)
+                    key = block_key(md, t_cfg)
+                    cached = read_cache(settings.cache_dir, key)
+                    if cached and not _needs_retry({"original": md, **cached}):
+                        block.update(original=md, translated=cached["translated"])
+                        return
                     protected_md, restore_md = sanitize.protect_formulas(md)
                     try:
                         translated = await translate_text(
                             protected_md, source_lang, target_lang, t_cfg
                         )
-                        block["translated"] = sanitize.strip_stray_emphasis(
+                        translated = sanitize.strip_stray_emphasis(
                             restore_md(
                                 sanitize.strip_prompt_echo(
                                     translated or "", t_cfg.get("doc_title")
                                 )
                             )
                         )
-                        if not sanitize.is_echo(
-                            md, block["translated"], target_lang
-                        ):
-                            write_cache(
-                                settings.cache_dir,
-                                translate_key(
-                                    text_hash(md), target_lang, model, PROMPT_VERSION
-                                ),
-                                {"translated": block["translated"]},
-                            )
+                        if not _needs_retry({"original": md, "translated": translated}):
+                            block.update(original=md, translated=translated)
+                            write_cache(settings.cache_dir, key, {"translated": translated})
+                    except TranslationAuthError:
+                        raise
                     except Exception as e:
-                        print(f"[formula] 混合块重译失败（识别结果保留）: {e}")
+                        print(f"[formula] 混合块重译失败（保留原段落）: {e}")
 
-            await asyncio.gather(
-                *[_fx_one(p, b) for p, b in fx_targets], return_exceptions=True
+            await _run_translation_group(auth, _fx_one, fx_targets)
+
+        _check_cancelled(job)
+        # 仅统计需翻译的正文，图表、纯公式保留原样不算译文。
+        stats["tr_failed"] = sum(_needs_retry(block) for block in text_blocks)
+        stats["tr_success"] = len(text_blocks) - stats["tr_failed"]
+        if text_blocks and not stats["tr_success"]:
+            raise ValueError(
+                f"全部 {len(text_blocks)} 个段落翻译失败，请检查翻译服务、模型和 API Key 后重试"
             )
-
-        # 取消检查（最后闸口）：文献删除后绝不回写索引
-        if job.get("_cancel"):
-            job["status"] = "failed"
-            job["error"] = "已取消（文献已删除）"
-            job["finished_at"] = time.time()
-            return
-
-        job["pages"] = pages
-        job["status"] = "done"
-        job["progress"] = 100
-        job["finished_at"] = time.time()
-
-        # 持久化文档索引（主页"已翻译文章"列表的数据源）。
-        # 结果此前只存内存 _jobs（TTL 淘汰），重启即失；索引写入失败
-        # 只影响主页列表，绝不阻断主链路。
-        try:
-            import docs_index
-
-            docs_index.upsert_doc(
-                settings.data_dir,
-                {
-                    "doc_id": pdf_hash[:16],
-                    # 既定决策：索引标题直接用上传文件名（去 .pdf），
-                    # 想改名就改文件名。提取的 doc_title 只用于术语表提示词
-                    # 与页眉剔除，不再决定卡片标题。
-                    "title": os.path.splitext(
-                        os.path.basename(display_name or file_path)
-                    )[0],
-                    "file_path": os.path.abspath(file_path),
-                    "pdf_hash": pdf_hash,
-                    "page_count": len(pages),
-                    "file_mtime": int(os.path.getmtime(file_path)),
-                    "status": "done",
-                },
-            )
-        except Exception as e:
-            print(f"[docs_index] 索引写入失败（不阻断主链路）: {e}")
+        version = make_version(t_cfg, stats, ocr_cfg)
+        await asyncio.to_thread(
+            write_snapshot, settings.cache_dir, pdf_hash, version["id"],
+            {"doc_title": doc_title, "pages": pages, "terms": t_cfg.get("terms") or {}},
+        )
+        # 快照持久化后再切换活动版本。重新读取最新索引，保留翻译期间的改名和归档。
+        _check_cancelled(job)
+        previous = docs_index.get_doc(settings.data_dir, pdf_hash[:16]) or {}
+        previous.pop("reader", None)  # 完成重排后可直接打开该版本
+        previous.pop("pending_profile", None)
+        history = [
+            v for v in previous.get("translation_versions", []) if v["id"] != version["id"]
+        ]
+        docs_index.upsert_doc(
+            settings.data_dir,
+            {
+                **previous,
+                "doc_id": pdf_hash[:16],
+                "doc_title": doc_title,
+                "title": previous.get("title") or os.path.splitext(
+                    os.path.basename(display_name or file_path)
+                )[0],
+                "file_path": os.path.abspath(file_path),
+                "pdf_hash": pdf_hash,
+                "page_count": len(pages),
+                "file_mtime": int(os.path.getmtime(file_path)),
+                "status": "done",
+                "last_completed_job": job_id,
+                "translated_at": version["translated_at"],
+                "tr_failed": stats["tr_failed"],
+                "translation_versions": [version, *history],
+                "active_version": version["id"],
+            },
+        )
+        job.update(pages=pages, status="done", progress=100, active_version=version["id"])
+    except asyncio.CancelledError:
+        job.update(status="failed", error="已取消")
+        if not job.get("_cancel"):
+            _record_stopped(job, "interrupted")
+            raise
     except Exception as e:
         job["status"] = "failed"
         job["error"] = str(e)
-        job["progress"] = job.get("progress", 0)
+        if isinstance(e, TranslationAuthError):
+            stats["tr_success"] = sum(
+                bool((b.get("translated") or "").strip()) for b in text_blocks
+            )
+            stats["tr_failed"] = len(text_blocks) - stats["tr_success"]
+        if not job.get("_cancel"):
+            _record_stopped(job, "failed")
+    finally:
         job["finished_at"] = time.time()
+        job.pop("_configs", None)
+        job.pop("_task", None)
+        if fig_jobs:
+            for _, _, task in fig_jobs:
+                task.cancel()
+            await asyncio.gather(*(t for _, _, t in fig_jobs), return_exceptions=True)
 
 
-async def open_cached_doc(pdf_hash: str, page_count: int, file_path: str) -> dict:
+async def open_cached_doc(
+    pdf_hash: str, page_count: int, file_path: str, version: dict | None = None
+) -> dict:
     """从缓存重建已翻译文档（主页点卡片秒开）。
 
-    - 不跑 OCR、不发任何翻译 API 请求：页面块来自页级 OCR 缓存
-      （文本层伪模型名优先，扫描页视觉缓存兜底），译文按当前配置的
-      translate_key 读缓存——翻译后没改模型/语言时全文命中；
+    - 优先读取指定版本或最近成功版本的整篇快照，不依赖当前模型；
+    - 旧文献回退到页级 OCR 缓存和段落译文缓存，不发任何翻译 API 请求；
     - 重建链路与管线同构：切块 → 标题提取/页眉剔除 → 跨页合并；
     - 个别页缓存缺失保留空占位（保持页序）；整篇提取缓存全缺时抛
       ValueError（端点转 404，引导重新翻译）；
@@ -1142,33 +1365,101 @@ async def open_cached_doc(pdf_hash: str, page_count: int, file_path: str) -> dic
     返回 {pages, file_exists, doc_title}。
     """
     cache_dir = settings.cache_dir
-    vision_model = settings.ocr_config.get("model", "")
+    file_exists = bool(file_path) and os.path.isfile(file_path)
+    pending_profile = None
+    if version is None:
+        doc = docs_index.get_doc(settings.data_dir, pdf_hash[:16]) or {}
+        pending_profile = doc.get("pending_profile")
+        versions = doc.get("translation_versions") or []
+        if versions:
+            version = next(
+                (v for v in versions if v["id"] == doc.get("active_version")), versions[0]
+            )
+    if version:
+        snapshot = await asyncio.to_thread(read_snapshot, cache_dir, pdf_hash, version["id"])
+        if snapshot:
+            from pipeline.saved_layout import prepare_reading
+
+            await asyncio.to_thread(
+                prepare_reading, snapshot["pages"], file_path, pdf_hash, cache_dir,
+                version, settings.translate_config,
+            )
+            # 旧快照缺少保留原文标记。只修正本次阅读结果，不写回历史版本。
+            for page in snapshot["pages"]:
+                for block in page.get("blocks", []):
+                    if not (block.get("translated") or "").strip() and sanitize.is_standalone_metadata(
+                        block.get("original") or ""
+                    ):
+                        block["keep_original"] = True
+            return {
+                "pages": snapshot["pages"],
+                "file_exists": file_exists,
+                "doc_title": snapshot.get("doc_title", ""),
+                "active_version": version["id"],
+            }
+        if version.get("term_count"):
+            # 术语明细随快照保存，缺失时禁止把另一套词表的旧译文误作当前版本。
+            raise ValueError("该术语版本的译文快照已失效，请重新翻译")
+
+    # 只在回读历史文献时使用无来源的旧键，实际新建任务不会取用这些缓存。
+    profile = version or pending_profile or {}
+    legacy = not profile.get("service_id")
+    ocr_scope = profile.get("ocr_profile", "")
+    vision_model = profile.get("ocr_model", settings.ocr_config.get("model", ""))
+    t_cfg = profile or settings.translate_config
+    if not version and pending_profile and pending_profile.get("term_count"):
+        current = translation_profile(
+            settings.translate_config, settings.ocr_config,
+            legacy_layout=not pending_profile.get("reflow_version"),
+            reflow_version=pending_profile.get("reflow_version"),
+        )
+        if current["id"] != pending_profile["id"]:
+            raise ValueError("未完成任务的术语或服务已变更，请恢复设置后继续或重新翻译")
+        t_cfg = settings.translate_config
 
     pages: list = []
+    # 旧文献缺快照时优先用旧分段回填译文。打开已存文献从不升级或请求 OCR。
+    legacy_pages = set()
+    layouts = ((profile["reflow_version"],) if profile.get("reflow_version")
+               else (*_OLD_LAYOUTS, TEXT_LAYER_MODEL))
     for i in range(max(0, page_count)):
-        cached = read_cache(cache_dir, ocr_key(pdf_hash, i, TEXT_LAYER_MODEL))
+        for layout_version in layouts:
+            cached = read_cache(cache_dir, ocr_key(pdf_hash, i, layout_version, ocr_scope))
+            if cached and cached.get("blocks"):
+                break
         if cached and cached.get("blocks"):
             pages.append({"page": i, "blocks": cached["blocks"]})
+            if layout_version == _LEGACY_LAYOUT:
+                legacy_pages.add(i)
             continue
         vcached = read_cache(
-            cache_dir, ocr_key(pdf_hash, i, vision_model + VISION_CACHE_SUFFIX)
+            cache_dir, ocr_key(pdf_hash, i, vision_model + VISION_CACHE_SUFFIX, ocr_scope)
         )
         if vcached and vcached.get("blocks"):
             pages.append({"page": i, "blocks": vcached["blocks"]})
+            if not profile.get("reflow_version"):
+                legacy_pages.add(i)
         else:
             pages.append({"page": i, "blocks": []})
     if not any(p["blocks"] for p in pages):
         raise ValueError("该文档的提取缓存已不存在，请重新翻译")
 
-    pages = [_split_page(p) for p in pages]
+    pages = [_split_page(p, legacy_layout=p["page"] in legacy_pages) for p in pages]
     doc_title = _extract_doc_title(pages, file_path)
     _ensure_title_heading(pages, doc_title)
     _remove_running_header(pages, doc_title)
+    if profile.get("reflow_version") == TEXT_LAYER_MODEL:
+        await asyncio.to_thread(guard_pages, pages, file_path, _guard_dir(pdf_hash))
     pages = _merge_cross_page(pages)
 
-    t_cfg = dict(settings.translate_config)
-    target_lang = t_cfg.get("target_language", "en")
-    model = t_cfg.get("model", "")
+    # 公式缓存按 bbox 寻址，需先恢复坐标，再查对应历史版本的 OCR 缓存。
+    if file_exists:
+        try:
+            from pipeline.layout import attach_block_bboxes
+
+            await asyncio.to_thread(attach_block_bboxes, file_path, pages)
+        except Exception as e:  # 原版模式是增值能力，绝不阻断重开
+            print(f"[docs_open] bbox 标注失败（原版模式降级为无坐标）: {e}")
 
     for page in pages:
         for block in page["blocks"]:
@@ -1176,8 +1467,10 @@ async def open_cached_doc(pdf_hash: str, page_count: int, file_path: str) -> dic
                 (block.get("original") or "").strip()
             )
             block["original"] = original
-            if not original:
+            if not original or block.get("layout_issue"):
                 block["translated"] = ""
+                continue
+            if _restore_standalone_metadata(block, t_cfg, legacy=legacy):
                 continue
             if _PURE_IMAGE.match(original):
                 block["translated"] = original  # 图表块：译文=原图快照
@@ -1190,25 +1483,25 @@ async def open_cached_doc(pdf_hash: str, page_count: int, file_path: str) -> dic
                     from ocr.formula import load_cached_formula
 
                     cached_latex = load_cached_formula(
-                        pdf_hash, page["page"], bbox, settings.ocr_config, cache_dir
+                        pdf_hash, page["page"], bbox, {"model": vision_model}, cache_dir,
+                        profile=ocr_scope,
                     )
                     if cached_latex:
                         block["translated"] = cached_latex
                 continue
-            key = translate_key(text_hash(original), target_lang, model, PROMPT_VERSION)
+            key = block_key(original, t_cfg, legacy=legacy)
             cached = read_cache(cache_dir, key)
             block["translated"] = (cached or {}).get("translated", "")
 
-    file_exists = bool(file_path) and os.path.isfile(file_path)
-    if file_exists:
-        try:
-            from pipeline.layout import attach_block_bboxes
+    from pipeline.saved_layout import prepare_reading
 
-            await asyncio.to_thread(attach_block_bboxes, file_path, pages)
-        except Exception as e:  # 原版模式是增值能力，绝不阻断重开
-            print(f"[docs_open] bbox 标注失败（原版模式降级为无坐标）: {e}")
-
-    return {"pages": pages, "file_exists": file_exists, "doc_title": doc_title}
+    await asyncio.to_thread(
+        prepare_reading, pages, file_path, pdf_hash, cache_dir, version or {}, settings.translate_config,
+    )
+    return {
+        "pages": pages, "file_exists": file_exists, "doc_title": doc_title,
+        "active_version": (version or {}).get("id"),
+    }
 
 
 async def get_pipeline_status(job_id: str) -> dict:
@@ -1228,4 +1521,5 @@ async def get_pipeline_status(job_id: str) -> dict:
         "pages": job.get("pages", []),
         "error": job.get("error"),
         "stats": job.get("stats"),
+        "active_version": job.get("active_version"),
     }

@@ -184,6 +184,51 @@ def test_worker_silence_timeout(tmp_path, monkeypatch):
     assert proc.killed
 
 
+def test_failed_cache_write_does_not_strand_page_waiters(tmp_path, monkeypatch):
+    region = {"label": "title", "conf": .9, "bbox": [10, 10, 40, 20]}
+    proc = _FakeProc(_FakeStream([
+        _ndline({"page": pno, "regions": [region]}) for pno in (0, 1)
+    ] + [_ndline({"done": True})]))
+    provider, _ = _make_provider(tmp_path, monkeypatch, proc)
+
+    def no_space(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(layout_model, "write_cache", no_space)
+
+    async def run():
+        await provider.start([0, 1])
+        try:
+            for pno in (0, 1):
+                assert await asyncio.wait_for(provider.regions(pno), timeout=1) == [region]
+        finally:
+            await provider.close()
+
+    asyncio.run(run())
+
+
+def test_unexpected_worker_read_error_and_early_close_release_all_waiters(tmp_path, monkeypatch):
+    async def broken():
+        raise ValueError("line too long")
+
+    async def run(early_close):
+        proc = _FakeProc(_FakeStream(hang=True))
+        if not early_close:
+            proc.stdout.readline = broken
+        provider, _ = _make_provider(tmp_path, monkeypatch, proc)
+        await provider.start([0, 1])
+        if early_close:
+            await provider.close()
+        try:
+            assert await asyncio.wait_for(provider.regions(1), timeout=1) is None
+            assert proc.killed
+        finally:
+            await provider.close()
+
+    asyncio.run(run(True))
+    asyncio.run(run(False))
+
+
 # ── 运行时缺失：unavailable，不抛异常 ─────────────────────────────
 
 def test_runtime_missing_marks_unavailable(tmp_path, monkeypatch):

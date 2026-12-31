@@ -16,6 +16,24 @@ import sys
 import json
 import uuid
 
+# 桌面端归档工具使用独立短进程，不启动服务、不清理端口、不重定向输出。
+if __name__ == "__main__" and sys.argv[1:2] == ["--library"]:
+    # Windows 冻结环境可能忽略 PYTHONIOENCODING，桌面命令按 UTF-8 读取两条管道。
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    sys.argv.pop(1)
+    if sys.argv[1:2] == ["cleanup"]:
+        from local_data import cleanup
+        from pathlib import Path
+
+        print(f"已清理 {cleanup(Path(sys.argv[2]) / 'cache'):,} 字节的过期临时文件")
+    else:
+        from library_archive import main as archive_main
+
+        archive_main()
+    raise SystemExit(0)
+
 import httpx
 
 # 冻结态（PyInstaller）stderr/stdout 尽早落盘：onefile + GUI 子系统下若崩溃
@@ -55,11 +73,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pipeline.processor import (
     run_pipeline,
     get_pipeline_status,
-    running_job_count,
+    PipelineBusyError,
     list_running_jobs,
-    MAX_RUNNING_JOBS,
 )
 from config import settings
+from pipeline.progress import ProgressFeed
+import reading
+import local_data
+
+progress_feed = ProgressFeed()
 
 # uvicorn 的默认 logger 不覆盖端点内 except 的异常细节；
 # 统一经 root logger 输出（dev 由 dev-start.ps1 重定向到 logs/backend-dev.log），
@@ -72,7 +94,15 @@ logger = logging.getLogger("pdf-reader")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import docs_index
+
     await settings.init()
+    try:
+        interrupted = docs_index.recover_interrupted(settings.data_dir)
+        if interrupted:
+            logger.info("前次运行有 %d 篇文献未完成翻译，已标记为中断", interrupted)
+    except OSError:
+        logger.warning("修复中断的翻译状态失败", exc_info=True)
     # 启动即打印实际生效的数据目录，兜底轨激活时显式告警
     logger.info("数据目录: %s（config.json / cache/ / docs_index.json 统一在此）", settings.data_dir)
     logger.info("配置文件: %s", settings.config_path)
@@ -85,12 +115,15 @@ async def lifespan(app: FastAPI):
     yield
 
 app = FastAPI(title="PDF Bilingual Reader API", lifespan=lifespan)
+app.include_router(reading.router)
+app.include_router(local_data.router)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Note-Highlights", "X-Note-Comments"],
 )
 
 @app.get("/api/health")
@@ -102,7 +135,7 @@ async def api_health():
 @app.post("/api/config/reload")
 async def api_reload_config():
     """显式刷新配置（R7）。日常处理已自动按 mtime 热更新，此端点用于保存配置后立即生效。"""
-    changed = settings.refresh()
+    changed = settings.refresh(force=True)
     return {"status": "ok", "changed": changed}
 
 
@@ -202,26 +235,31 @@ async def api_block_translate(payload: dict):
     用于两类场景：某段漏翻（"待翻译…"残留）或译文效果不佳，用户手动
     点按该段的「译/重译」按钮重新翻译。与全文管线走同一链路
     （公式保护 → 翻译 → 还原 → 清理），结果写回**同一缓存 key**
-    （text_hash + 目标语 + model + PROMPT_VERSION），重开文档不丢。
+    （服务、模型、语向、提示词版本和命中术语），重开文档不丢。
     注意：同 key 覆盖写，故"重翻"天然 bypass 旧缓存。
     """
     from translate.base import translate_text
     from translate import sanitize
-    from cache.file_cache import translate_key, text_hash, write_cache
-    from translate.providers.openai_compat import PROMPT_VERSION
+    from cache.file_cache import write_cache
+    from pipeline.versions import block_key, merge_glossary
 
     original = str(payload.get("original") or "")
     # 与全文管线一致：数学字母区规范化后再保护/翻译/算缓存键
     original = sanitize.normalize_math_letters(original).strip()
     if not original.strip():
         raise HTTPException(status_code=400, detail="原文为空")
+    settings.refresh()
     t_cfg = dict(settings.translate_config)
-    source_lang = payload.get("source_lang") or t_cfg.get(
-        "source_language", "zh"
-    )
-    target_lang = payload.get("target_lang") or t_cfg.get(
-        "target_language", "en"
-    )
+    if payload.get("source_lang"):
+        t_cfg["source_language"] = payload["source_lang"]
+    if payload.get("target_lang"):
+        t_cfg["target_language"] = payload["target_lang"]
+    doc = reading.block_context(payload, t_cfg)
+    if sanitize.is_standalone_metadata(original):
+        return {"keep_original": True, "translated": ""}
+    source_lang = t_cfg.get("source_language", "en")
+    target_lang = t_cfg.get("target_language", "zh")
+    t_cfg["glossary"] = {k: v for k, v in merge_glossary({}, t_cfg.get("terms")).items() if k in original}
     protected, restore = sanitize.protect_formulas(original)
     try:
         translated = await translate_text(
@@ -233,12 +271,11 @@ async def api_block_translate(payload: dict):
     out = sanitize.strip_stray_emphasis(
         restore(sanitize.strip_prompt_echo(translated or ""))
     )
-    key = translate_key(
-        text_hash(original),
-        target_lang,
-        t_cfg.get("model", ""),
-        PROMPT_VERSION,
-    )
+    if not out.strip() or sanitize.is_echo(original, out, target_lang) or sanitize.is_fused_translation(original, out):
+        raise HTTPException(502, "模型没有返回有效译文，原有译文已保留")
+    key = block_key(original, t_cfg)
+    if doc:
+        reading.update_snapshot_block(doc, payload, original, out)
     write_cache(settings.cache_dir, key, {"translated": out})
     return {"translated": out}
 
@@ -309,12 +346,6 @@ async def api_test_config(spec: dict):
 
 @app.post("/api/pipeline/run")
 async def api_run_pipeline(file_path: dict):
-    # 子集：全局翻译并发上限（前端本就收口 1，此守卫防绕过/多客户端）
-    if running_job_count() >= MAX_RUNNING_JOBS:
-        raise HTTPException(
-            status_code=429,
-            detail=f"已有 {MAX_RUNNING_JOBS} 个翻译任务进行中，请等待完成后再试",
-        )
     # 上传即入库：源 PDF 复制进 <data_dir>/files/，此后
     # 管线/阅读/导出全用库内副本——原文件移动/改名/删除零影响；原始
     # 文件名作为展示名传入（标题/文献库显示用）
@@ -338,8 +369,10 @@ async def api_run_pipeline(file_path: dict):
     try:
         result = await run_pipeline(fp, display_name=display)
         return result
-    except HTTPException:
-        raise
+    except PipelineBusyError as e:
+        raise HTTPException(status_code=429, detail=str(e))
+    except (FileNotFoundError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -361,10 +394,10 @@ async def api_cancel_pipeline(payload: dict):
 
 
 @app.get("/api/pipeline/status/{job_id}")
-async def api_get_pipeline_status(job_id: str):
+async def api_get_pipeline_status(job_id: str, since: int | None = None):
     try:
         result = await get_pipeline_status(job_id)
-        return result
+        return progress_feed.response(result, since)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -407,7 +440,7 @@ async def api_set_config(payload: dict):
     os.makedirs(parent, exist_ok=True)
     with open(settings.config_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
-    settings.refresh()
+    settings.refresh(force=True)
     return {"status": "ok"}
 
 
@@ -416,7 +449,7 @@ async def api_list_docs():
     """主页"已翻译文章"列表。file_exists 供前端标记源文件缺失。"""
     import docs_index
 
-    docs = docs_index.load_index(settings.data_dir)
+    docs = [reading.version_compatibility(doc) for doc in docs_index.load_index(settings.data_dir)]
     for d in docs:
         d["file_exists"] = bool(d.get("file_path")) and os.path.isfile(d["file_path"])
     return {"docs": docs, "folders": docs_index.load_folders(settings.data_dir)}
@@ -507,6 +540,11 @@ async def api_delete_doc(payload: dict):
     doc = docs_index.get_doc(settings.data_dir, doc_id)
     if not docs_index.delete_doc(settings.data_dir, doc_id):
         raise HTTPException(status_code=404, detail="文档索引中不存在该记录")
+    # 删除来自其它窗口或前端刚重载，仍要阻止后台任务重新登记。
+    from pipeline.processor import cancel_job
+    for job in list_running_jobs():
+        if job["job_id"].startswith(doc_id + "_"):
+            cancel_job(job["job_id"])
     # 快照图缓存（cache/images/<doc_id>）
     shutil.rmtree(
         os.path.join(settings.cache_dir, "images", doc_id), ignore_errors=True
@@ -553,23 +591,36 @@ async def api_open_doc(payload: dict):
 
                 with pymupdf.open(fp) as pdf:
                     page_count = len(pdf)
-                doc = {**doc, "page_count": page_count, "status": "done"}
-                docs_index.upsert_doc(settings.data_dir, doc)
-                logger.info("重开时修复缺页数记录 doc_id=%s page_count=%d", doc_id, page_count)
             except Exception:
                 logger.warning("修复缺页数记录失败 doc_id=%s", doc_id, exc_info=True)
     try:
+        version = reading.version_for(doc, payload.get("version_id"))
         result = await processor.open_cached_doc(
             doc.get("pdf_hash", ""),
             page_count,
             doc.get("file_path") or "",
+            version=version,
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception:
         logger.exception("重开文档失败 doc_id=%s", doc_id)
         raise HTTPException(status_code=502, detail="重开文档失败，详见后端日志")
-    return {**result, "doc": doc}
+    if page_count and not doc.get("page_count"):
+        # 从 PDF 恢复页数只能说明文件可读，不能证明翻译已完成。
+        fresh = docs_index.get_doc(settings.data_dir, doc_id)
+        if fresh and not fresh.get("page_count"):
+            active = any(j["job_id"].startswith(doc_id + "_") for j in list_running_jobs())
+            doc = {**fresh, "page_count": page_count}
+            if not active and doc.get("status") == "translating" and doc.get("reader") != "babeldoc":
+                doc["status"] = "interrupted"
+            try:
+                docs_index.upsert_doc(settings.data_dir, doc)
+            except OSError:
+                logger.warning("修复页数写入失败 doc_id=%s", doc_id, exc_info=True)
+    return {**result, "doc": reading.version_compatibility(doc)}
 
 
 # 前端日志上报：崩溃/未捕获异常落盘（打包 exe 无控制台，这是排查崩溃的主线索）
@@ -662,18 +713,20 @@ async def api_library_import(payload: dict):
         title = raw_base
     # upsert 是整条替换：带旧记录字段（page_count 等）以免丢失
     old = docs_index.get_doc(settings.data_dir, pdf_hash[:16]) or {}
+    readable = old.get("active_version") or (
+        old.get("reader") == "babeldoc" and old.get("status") == "done"
+    )
     docs_index.upsert_doc(
         settings.data_dir,
         {
             **old,
             "doc_id": pdf_hash[:16],
-            "title": title,
+            "title": old.get("title") or title,
             "file_path": fp,
             "pdf_hash": pdf_hash,
             "file_mtime": int(os.path.getmtime(fp)),
             "page_count": page_count,
-            "status": "translating",
-            "reader": "babeldoc",
+            **({} if readable else {"status": "translating", "reader": "babeldoc"}),
         },
     )
     return {"path": fp, "doc_id": pdf_hash[:16]}
@@ -704,11 +757,11 @@ async def api_export_babeldoc(payload: dict):
     """启动 BabelDOC 双语 PDF 导出。
 
     入参 {file_path}；复用设置里的翻译 API 配置（api_url/key/model）。
-    缓存命中（<cache>/babeldoc/<pdf_hash>/<model>/ 下已有 dual PDF）瞬时返回
-    done+cached=true；同一 (pdf_hash, model) 进行中任务幂等复用。
+    相同文件、服务和模型的有效产物返回 done+cached=true，运行中的相同任务幂等复用。
     """
     from export import babeldoc_export
 
+    settings.refresh()
     try:
         return await babeldoc_export.start_export(
             str(payload.get("file_path") or ""),
@@ -725,6 +778,7 @@ async def api_export_babeldoc_cached(file_path: str):
     """探测文档是否已有排版对照产物。"""
     from export import babeldoc_export
 
+    settings.refresh()
     return await babeldoc_export.check_cached(
         file_path, settings.translate_config, settings.cache_dir
     )

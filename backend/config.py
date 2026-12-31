@@ -53,12 +53,12 @@ class Settings:
                 return os.path.join(app_data, "pdf-reader", "config.json")
         return os.path.join(os.path.expanduser("~"), ".pdf-reader", "config.json")
 
-    def refresh(self) -> bool:
+    def refresh(self, *, force: bool = False) -> bool:
         try:
-            mtime = os.path.getmtime(self.config_path)
+            mtime = os.stat(self.config_path).st_mtime_ns
         except OSError:
             return False
-        if mtime != self._mtime:
+        if force or mtime != self._mtime:
             self._load()
             return True
         return False
@@ -101,7 +101,7 @@ class Settings:
             self.ocr_config = self._default_ocr()
             self.translate_config = self._default_translate()
         try:
-            self._mtime = os.path.getmtime(self.config_path)
+            self._mtime = os.stat(self.config_path).st_mtime_ns
         except OSError:
             self._mtime = -1
 

@@ -25,6 +25,9 @@ interface BabelDocState {
   stage: string;
   cached: boolean;
   dualPath: string;
+  alternatePath: string;
+  openAlternate: (filePath: string) => void;
+  invalidate: () => void;
   error: string;
   jobId: string | null;
   /** 当前文件路径（判断点击时是否换了一篇文档） */
@@ -49,6 +52,9 @@ interface BabelDocState {
 }
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+let probeId = 0;
+let serviceChanged = false;
+let pollingJob: string | null = null;
 
 function stopPolling() {
   if (pollTimer) {
@@ -63,13 +69,28 @@ export const useBabelDocStore = create<BabelDocState>((set, get) => ({
   stage: "",
   cached: false,
   dualPath: "",
+  alternatePath: "",
   error: "",
   jobId: null,
   filePath: null,
 
+  invalidate: () => {
+    probeId++;
+    serviceChanged = get().phase === "running";
+    if (!serviceChanged) set({ phase:"idle", filePath:null, dualPath:"", alternatePath:"", jobId:null, cached:false });
+  },
+  openAlternate: (filePath) => {
+    const current = get();
+    if (current.phase !== "idle" || current.filePath !== filePath || !current.alternatePath) return;
+    probeId++;
+    set({ phase: "done", dualPath: current.alternatePath, progress: 100, cached: true });
+  },
   probeCached: async (filePath) => {
+    if (get().phase === "running") return false;
+    const id = ++probeId;
     try {
       const r = await checkBabeldocCached(filePath);
+      if (id !== probeId || get().phase === "running") return false;
       if (r.cached && r.dual_path) {
         set({
           phase: "done",
@@ -77,12 +98,14 @@ export const useBabelDocStore = create<BabelDocState>((set, get) => ({
           stage: "",
           cached: true,
           dualPath: r.dual_path,
+          alternatePath: "",
           error: "",
           jobId: null,
           filePath,
         });
         return true;
       }
+      set({filePath, phase:"idle", dualPath:"", alternatePath:r.alternate_path ?? "", cached:false, jobId:null});
     } catch {
       /* 探测失败按未缓存处理（确认卡兜底） */
     }
@@ -94,17 +117,18 @@ export const useBabelDocStore = create<BabelDocState>((set, get) => ({
     // force 只跳过「已完成」——重新翻译要按当前模型再问一次后端
     // （模型变了缓存目录不同，会真正重跑；模型没变后端仍秒回缓存）。
     // 进行中的任务不在这里改状态，调用方先看 phase === "running"。
-    if (
-      get().filePath === filePath &&
-      (get().phase === "running" || (!opts?.force && get().phase === "done"))
-    ) {
+    if (get().phase === "running" || (get().filePath === filePath && !opts?.force &&
+        get().phase === "done" && !get().alternatePath)) {
       return;
     }
+    ++probeId;
+    serviceChanged = false;
     stopPolling();
     set({
       phase: "running",
       progress: 0,
       stage: "启动中",
+      alternatePath: "",
       cached: false,
       dualPath: "",
       error: "",
@@ -126,11 +150,14 @@ export const useBabelDocStore = create<BabelDocState>((set, get) => ({
   },
 
   reattachRunning: (jobId, filePath, progress) => {
+    ++probeId;
+    serviceChanged = false;
     stopPolling();
     set({
       phase: "running",
       progress,
       stage: "重接管",
+      alternatePath: "",
       cached: false,
       dualPath: "",
       error: "",
@@ -154,6 +181,11 @@ export const useBabelDocStore = create<BabelDocState>((set, get) => ({
 
   /** 内部：把后端 job 快照落到 store（下划线约定为非公开 action） */
   _applyJob(job: BabelDocJob) {
+    if (serviceChanged && job.status === "done") {
+      stopPolling();
+      set({phase: "idle", jobId:null, progress:0, stage:"", dualPath:"", alternatePath:""});
+      return;
+    }
     if (job.status === "done") {
       stopPolling();
       set({
@@ -182,9 +214,11 @@ export const useBabelDocStore = create<BabelDocState>((set, get) => ({
 
   async _poll() {
     const jobId = get().jobId;
-    if (!jobId) return;
+    if (!jobId || pollingJob === jobId || get().phase !== "running") return;
+    pollingJob = jobId;
     try {
       const job = await getBabeldocStatus(jobId);
+      if (jobId !== get().jobId || get().phase !== "running") return;
       if (!job) {
         // 后端重启丢任务：回 idle，用户重按即可（产物/幂等由后端兜底）
         stopPolling();
@@ -192,9 +226,11 @@ export const useBabelDocStore = create<BabelDocState>((set, get) => ({
         return;
       }
       get()._applyJob(job);
-    } catch (e) {
-      stopPolling();
-      set({ phase: "error", error: String(e), stage: "" });
+    } catch {
+      if (jobId !== get().jobId || get().phase !== "running") return;
+      set({ stage: "进度查询中断，正在重连…" });
+    } finally {
+      if (pollingJob === jobId) pollingJob = null;
     }
   },
 }));

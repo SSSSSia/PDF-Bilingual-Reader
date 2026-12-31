@@ -21,18 +21,17 @@ export const ZOOM_ORIGINAL_DEFAULT = 0.7;
 export const ZOOM_REWRITE_DEFAULT = 1;
 const ZOOM_STORAGE_KEY = "pdf-reader.zoom";
 
-/** 上传翻译模式：typeset = 自研重排版管线（默认，功能全）；
+/** 添加方式：local = 仅本地入库；typeset = 自研重排版管线（默认）；
  * babeldoc = BabelDOC 对照直出（原版排版、质量更稳，仅英→中，
  * 无重排版/点击翻译/Markdown 导出）。按任务约定走 localStorage
  * （`pdf-reader.uploadMode`），不进 config.json。 */
-export type UploadMode = "typeset" | "babeldoc";
+export type UploadMode = "typeset" | "babeldoc" | "local";
 const UPLOAD_MODE_STORAGE_KEY = "pdf-reader.uploadMode";
 
 function loadUploadMode(): UploadMode {
   try {
-    return localStorage.getItem(UPLOAD_MODE_STORAGE_KEY) === "babeldoc"
-      ? "babeldoc"
-      : "typeset";
+    const value = localStorage.getItem(UPLOAD_MODE_STORAGE_KEY);
+    return value === "babeldoc" || value === "local" ? value : "typeset";
   } catch {
     /* localStorage 不可用 → 默认重排版 */
     return "typeset";

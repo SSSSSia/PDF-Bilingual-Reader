@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 
@@ -41,6 +42,26 @@ _LANG_NAMES = {
 
 # 术语表条数上限
 _GLOSSARY_MAX = 30
+
+
+class TranslationAuthError(RuntimeError):
+    """本次任务的翻译凭据无效或没有模型访问权限，拆小批次也无法解决。"""
+
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__(
+            f"翻译服务鉴权失败（HTTP {status_code}），请检查 API Key 和模型访问权限后重试"
+        )
+
+
+class TranslationAuthGuard:
+    """各任务独立创建，术语抽取和正文批次的配置浅拷贝共享本次拒绝状态。"""
+
+    status_code: int | None = None
+
+    def check(self) -> None:
+        if self.status_code is not None:
+            raise TranslationAuthError(self.status_code)
 
 
 def _lang_name(code: str, fallback: str) -> str:
@@ -164,6 +185,9 @@ class OpenAICompatProvider(BaseTranslator):
     async def translate(
         self, text: str, source_lang: str, target_lang: str, config: dict
     ) -> str:
+        guard = config.get("_auth_guard")
+        if isinstance(guard, TranslationAuthGuard):
+            guard.check()
         api_key = config.get("api_key", "")
         api_url = config.get("api_url", "https://api.siliconflow.cn/v1")
         model = config.get("model", "deepseek-ai/DeepSeek-V4-Flash")
@@ -204,12 +228,20 @@ class OpenAICompatProvider(BaseTranslator):
             json=payload,
             headers=headers,
         )
+        if resp.status_code in (401, 403):
+            if isinstance(guard, TranslationAuthGuard):
+                guard.status_code = resp.status_code
+            # 不向日志或界面暴露服务商返回的凭据片段。
+            raise TranslationAuthError(resp.status_code)
         if resp.status_code != 200:
             # 保留响应体，4xx 的具体原因（模型名/参数错误）都在 body 里
             raise RuntimeError(
                 f"翻译请求失败 HTTP {resp.status_code}: {resp.text[:300]}"
             )
         data = resp.json()
+        # 已返回的截断响应可能计费，应在内容校验及重试之前计入。
+        from local_data import record_usage
+        await asyncio.to_thread(record_usage, config, model, data.get("usage"))
 
         # finish_reason=length 说明输出被 max_tokens 截断。
         # 合并批次截断 → 段数不匹配 → 旧版静默降级；单段截断 → 译文缺尾。
@@ -252,6 +284,8 @@ class OpenAICompatProvider(BaseTranslator):
         if len(chunk) == 1:
             try:
                 return [await self.translate(chunk[0], source_lang, target_lang, cfg)]
+            except TranslationAuthError:
+                raise
             except Exception as e:
                 print(f"[translate] 单段翻译失败: {e}")
                 return [""]
@@ -287,10 +321,14 @@ class OpenAICompatProvider(BaseTranslator):
                     results[i] = await self.translate(
                         chunk[i], source_lang, target_lang, cfg
                     )
+                except TranslationAuthError:
+                    raise
                 except Exception as e:
                     print(f"[translate] 单段翻译失败 id={i}: {e}")
                     results[i] = ""
             return results
+        except TranslationAuthError:
+            raise
         except Exception as e:
             # 传输层失败（HTTP/截断/非 JSON 整体输出）→ 减半重试：
             # 小批次输出更短，可解 finish_reason=length；非 JSON 输出

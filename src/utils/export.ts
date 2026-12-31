@@ -51,7 +51,10 @@ export async function exportBilingual(
 ): Promise<boolean> {
   const content = buildMarkdown(pages, meta);
   const defaultName = `${docTitle(fileName)}-双语-${today()}.md`;
+  return saveMarkdown(content, defaultName);
+}
 
+export async function saveMarkdown(content: string, defaultName: string): Promise<boolean> {
   if (isTauri()) {
     try {
       const selected = await save({
