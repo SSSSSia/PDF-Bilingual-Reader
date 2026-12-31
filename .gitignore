@@ -4,6 +4,13 @@ src-tauri/target/
 # 打包产物：sidecar 后端 exe 由 PyInstaller 生成，体积大且机器相关，不入库
 src-tauri/sidecar/
 build/
+# 安装包和分卷只通过 Release 分发。即使移出构建目录也不纳入源码。
+*.[eE][xX][eE]
+*.[mM][sS][iI]
+*.[mM][sS][iI][xX]
+*.[pP][aA][rR][tT][0-9]*
+*.[eE][xX][eE].[0-9][0-9][0-9]
+*.[mM][sS][iI].[0-9][0-9][0-9]
 *.pdb
 *.ilk
 .env
